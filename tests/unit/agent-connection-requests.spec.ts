@@ -220,6 +220,67 @@ describe('ConnectionRequests', () => {
     expect(reqs.list()[0]).toMatchObject({ count: 2, lastOutcome: 'refused' });
   });
 
+  it('remembers a pair the host turned down for the session, keeps its request and keeps counting', () => {
+    reqs.observe(row(), null);
+    expect(reqs.isOpenDeclined('s1', 'c1')).toBe(false);
+    reqs.declineInHost('s1', 'c1');
+    expect(reqs.isOpenDeclined('s1', 'c1')).toBe(true);
+    expect(reqs.isOpenDeclined('s1', 'c2')).toBe(false);
+    expect(reqs.isOpenDeclined('s2', 'c1')).toBe(false);
+    // Not a dismissal: the request stays and a further refusal still updates it.
+    expect(reqs.isDismissed('s1', 'c1')).toBe(false);
+    expect(reqs.observe(row({ tool: 'count' }), null)).toBe('updated');
+    expect(reqs.list()).toEqual([expect.objectContaining({ count: 2, lastTool: 'count' })]);
+    reqs.endSession('s1');
+    expect(reqs.isOpenDeclined('s1', 'c1')).toBe(false);
+  });
+
+  it('asks again about a pair declined in the host once the Connection has been open', () => {
+    expect(reqs.observe(row(), null)).toBe('added');
+    reqs.declineInHost('s1', 'c1');
+    reqs.declineInHost('s1', 'c2');
+    reqs.declineInHost('s2', 'c1');
+    // The service ends the request when the Connection opens, then clears the marks.
+    reqs.endConnection('c1');
+    reqs.clearMarks('c1');
+    expect(reqs.isOpenDeclined('s1', 'c1')).toBe(false);
+    expect(reqs.isOpenDeclined('s2', 'c1')).toBe(false);
+    // Only the Connection that opened: another one's no still stands.
+    expect(reqs.isOpenDeclined('s1', 'c2')).toBe(true);
+    expect(reqs.observe(row(), null)).toBe('added');
+  });
+
+  it('asks again about a pair dismissed in the app once the Connection has been open', () => {
+    reqs.observe(row(), null);
+    reqs.dismiss('s1', 'c1');
+    reqs.dismiss('s1', 'c2');
+    expect(reqs.observe(row(), null)).toBe('ignored');
+    reqs.clearMarks('c1');
+    expect(reqs.isDismissed('s1', 'c1')).toBe(false);
+    expect(reqs.isDismissed('s1', 'c2')).toBe(true);
+    expect(reqs.observe(row(), null)).toBe('added');
+  });
+
+  it('keeps a decline quiet when no open came in between', () => {
+    reqs.observe(row(), null);
+    reqs.declineInHost('s1', 'c1');
+    reqs.clearMarks('other');
+    expect(reqs.isOpenDeclined('s1', 'c1')).toBe(true);
+  });
+
+  it('keeps two Connections declined in the host by one session both declined', () => {
+    reqs.declineInHost('s1', 'c1');
+    reqs.declineInHost('s1', 'c2');
+    expect(reqs.isOpenDeclined('s1', 'c1')).toBe(true);
+    expect(reqs.isOpenDeclined('s1', 'c2')).toBe(true);
+    expect(reqs.isOpenDeclined('s1', 'c3')).toBe(false);
+  });
+
+  it('counts a dismissal as turned down too', () => {
+    reqs.dismiss('s1', 'c1');
+    expect(reqs.isOpenDeclined('s1', 'c1')).toBe(true);
+  });
+
   it('says whether a pair was dismissed, until its session ends', () => {
     expect(reqs.isDismissed('s1', 'c1')).toBe(false);
     reqs.dismiss('s1', 'c1');
