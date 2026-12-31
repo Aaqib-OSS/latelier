@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { BSONRegExp } from 'bson';
+import type { Document } from 'mongodb';
 import type {
   EffectiveReferenceRule,
   ReferenceAutodetectCandidate,
@@ -19,8 +21,8 @@ import { classifyMongoOpError } from '../mongo/errors.ts';
 import { ejsonEncode, parseEjsonField } from '../mongo/ejson.ts';
 import type { MongoPool } from '../mongo/MongoPool.ts';
 import { matchKey, pairInSourceOrder, valuesAtPath } from './referencePairing.ts';
-import { EXACT_BSON } from '../mongo/undo.ts';
-import { PROBE_TIMEOUT_MS, QUERY_TIMEOUT_MS, STATS_TIMEOUT_MS } from '../mongo/timeouts.ts';
+import { documentToShow, EXACT_BSON, RAW_BSON } from '../mongo/storedDocument.ts';
+import { PROBE_TIMEOUT_MS, QUERY_TIMEOUT_MS, queryBounds, STATS_TIMEOUT_MS } from '../mongo/timeouts.ts';
 import { ownSet } from '../ownProperty.ts';
 import type {
   ReferenceRuleInsert,
@@ -71,6 +73,28 @@ function buildInsert(input: ReferenceRuleCreateInput): ReferenceRuleInsert {
     created_at: now,
     updated_at: now,
   };
+}
+
+/** A value MongoDB reads as a condition when it stands in a filter bare. */
+function readsAsCondition(value: unknown): boolean {
+  if (value instanceof RegExp || value instanceof BSONRegExp) return true;
+  return typeof value === 'object' && value !== null && (Object.keys(value)[0]?.startsWith('$') ?? false);
+}
+
+/**
+ * The filter for documents whose `field` holds `value`, or one of its elements
+ * when it is an array. Undefined when there is nothing to look for: a null
+ * refers to nothing, while MongoDB would match it to every document without the
+ * field. `$eq` takes any stored value as it is; `$in` takes a regex as a
+ * pattern and refuses an object whose name starts with `$`.
+ */
+function holding(field: string, value: unknown): Document | undefined {
+  if (!Array.isArray(value)) return value == null ? undefined : { [field]: { $eq: value } };
+  const values = value.filter((v) => v != null);
+  if (values.length === 0) return undefined;
+  const conditions = values.filter(readsAsCondition);
+  const any = { [field]: { $in: values.filter((v) => !readsAsCondition(v)) } };
+  return conditions.length === 0 ? any : { $or: [any, ...conditions.map((v) => ({ [field]: { $eq: v } }))] };
 }
 
 export class ReferenceRulesService {
@@ -218,16 +242,15 @@ export class ReferenceRulesService {
     const coll = db.collection(rule.targetCollection);
     const projection = projectionToMongo(rule.projection);
     const t0 = Date.now();
+    const bounds = queryBounds(QUERY_TIMEOUT_MS, coll.db.client.options.socketTimeoutMS);
     try {
       // Array source value → match any element via $in, then order results to
       // follow the source array so the renderer can show "first ref". A match
       // that pairs with no source value is kept, after the ordered ones.
+      const filter = holding(rule.targetField, value);
+      if (!filter) return { ruleId: input.ruleId, found: false, documents: [], durationMs: Date.now() - t0 };
       if (Array.isArray(value)) {
-        if (value.length === 0) {
-          return { ruleId: input.ruleId, found: false, documents: [], durationMs: Date.now() - t0 };
-        }
-        const filter = { [rule.targetField]: { $in: value } } as Record<string, unknown>;
-        const docs = await coll.find(filter, { ...EXACT_BSON, projection, maxTimeMS: QUERY_TIMEOUT_MS }).toArray();
+        const docs = (await coll.find(filter, { ...RAW_BSON, projection, ...bounds }).toArray()).map(documentToShow);
         // The pairing reads each document's targetField. When the user's
         // projection leaves it out, read it in a second query that only pairs
         // and is never shown, so a projection that overlaps the path cannot
@@ -235,7 +258,7 @@ export class ReferenceRulesService {
         let keyDocs: unknown[] = docs;
         if (projection && !projectionCovers(rule.projection, rule.targetField)) {
           const keyed = await coll
-            .find(filter, { ...EXACT_BSON, projection: { [rule.targetField]: 1 }, maxTimeMS: QUERY_TIMEOUT_MS })
+            .find(filter, { ...EXACT_BSON, projection: { [rule.targetField]: 1 }, ...bounds })
             .toArray();
           const keyedById = new Map(keyed.map((k) => [matchKey(k._id), k]));
           keyDocs = docs.map((d) => keyedById.get(matchKey(d._id)));
@@ -253,13 +276,13 @@ export class ReferenceRulesService {
         };
       }
       const doc = await coll.findOne(
-        { [rule.targetField]: value } as Record<string, unknown>,
-        { ...EXACT_BSON, projection, maxTimeMS: QUERY_TIMEOUT_MS },
+        filter,
+        { ...RAW_BSON, projection, ...bounds },
       );
       return {
         ruleId: input.ruleId,
         found: doc !== null,
-        documents: doc ? [ejsonEncode(doc, false)] : [],
+        documents: doc ? [ejsonEncode(documentToShow(doc), false)] : [],
         durationMs: Date.now() - t0,
       };
     } catch (err) {
@@ -300,7 +323,7 @@ export class ReferenceRulesService {
     try {
       [docs, cols] = await Promise.all([
         needSample
-          ? db.collection(input.collection).find({}, { maxTimeMS: PROBE_TIMEOUT_MS }).limit(25).toArray()
+          ? db.collection(input.collection).find({}, queryBounds(PROBE_TIMEOUT_MS, db.client.options.socketTimeoutMS)).limit(25).toArray()
           : Promise.resolve(input.sampleDocs ?? []),
         db.listCollections({}, { nameOnly: true, maxTimeMS: STATS_TIMEOUT_MS }).toArray(),
       ]);

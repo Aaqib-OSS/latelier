@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest';
-import { Double, Int32, Long, ObjectId } from 'bson';
+import { BSONRegExp, Double, Int32, Long, ObjectId } from 'bson';
 import { MongoClient, MongoServerError, type CommandStartedEvent, type Db, type Document } from 'mongodb';
 import { MongoPool } from '../../electron/mongo/MongoPool';
 import { ReferenceRulesRepo } from '../../electron/db/repositories/ReferenceRulesRepo';
@@ -501,6 +501,38 @@ describe('ReferenceRulesService', () => {
     expect([...names(result)].sort((x, y) => String(x).localeCompare(String(y)))).toEqual(['A1', 'A2']);
   });
 
+  it('compares a stored value as a value, never as a query (#1124)', async () => {
+    const db = (await pool.write(CONN_ID).client()).db(DB_NAME);
+    await db.collection('items').deleteMany({});
+    // Insertion order matters: an operator read as one finds a decoy first.
+    await db.collection('items').insertMany([
+      { name: 'other', code: 'axc' },
+      { name: 'no code' },
+      { name: 'operator', code: { $gt: '' } },
+      { name: 'pattern', code: new BSONRegExp('a.c', 'i') },
+      { name: 'plain', code: 'b' },
+    ]);
+    const rule = svc.create({
+      owner: { connectionId: CONN_ID },
+      sourceDb: DB_NAME,
+      sourceCollection: 'orders',
+      sourceField: 'item_code',
+      targetDb: DB_NAME,
+      targetCollection: 'items',
+      targetField: 'code',
+    });
+    const found = async (value: unknown) =>
+      (await svc.resolve({ ruleId: rule.id, valueEjson: JSON.stringify(value) })).documents.map((d) => (d as { name: string }).name);
+    const pattern = { $regularExpression: { pattern: 'a.c', options: 'i' } };
+
+    expect(await found({ $gt: '' })).toEqual(['operator']);
+    expect(await found({ $ne: 'zzz' })).toEqual([]);
+    expect(await found(pattern)).toEqual(['pattern']);
+    expect(await found(null)).toEqual([]);
+    expect(await found(['b', pattern, null, { $gt: '' }])).toEqual(['plain', 'pattern', 'operator']);
+    expect(await found([null])).toEqual([]);
+  });
+
   it('returns an empty list for an empty array source', async () => {
     const rule = svc.create({
       owner: { connectionId: CONN_ID },
@@ -872,6 +904,7 @@ describe('ReferenceRulesService', () => {
       const refused = new MongoServerError({ message: 'not authorized', code: 13, codeName: 'Unauthorized' });
       const failingCursor = { limit: () => failingCursor, toArray: () => Promise.reject(refused) };
       const db = {
+        client: monitored,
         collection: (name: string) => (failing === 'find' ? { find: () => failingCursor } : real.collection(name)),
         listCollections: (...args: Parameters<Db['listCollections']>) =>
           failing === 'listCollections' ? failingCursor : real.listCollections(...args),

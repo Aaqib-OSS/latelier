@@ -16,11 +16,11 @@ import type {
   ProbeResult,
 } from '@shared/types';
 import { AGENT_OPEN_TIMEOUT_MS } from '../agent/agentLimits.ts';
-import { NotFoundError, ReadOnlyConnectionError, SystemError, ValidationError } from '../errors.ts';
+import { AppError, NotFoundError, ReadOnlyConnectionError, SystemError, ValidationError } from '../errors.ts';
 import type { Logger } from '../log.ts';
 import type { SecretsVault } from '../secrets/SecretsVault.ts';
 import { classifyMongoError, classifyMongoOpError, isMaxTimeMSExpired } from './errors.ts';
-import { QUERY_TIMEOUT_MS } from './timeouts.ts';
+import { QUERY_TIMEOUT_MS, queryBounds } from './timeouts.ts';
 import { topologyFromHello, type HelloResponse } from './topology.ts';
 import { buildOptions, buildUri, redactUriUserInfo } from './uri.ts';
 
@@ -119,6 +119,20 @@ const CONNECTION_LOSS_GRACE_MS = 5_000;
 export interface WriteGrant {
   db(dbName?: string): Promise<Db>;
   client(): Promise<MongoClient>;
+  /**
+   * Runs `op` on `db`, or on a client of its own when the Connection's socket
+   * timeout is too short to hear the answer to an operation allowed `limitMs`.
+   *
+   * Only for `createCollection` and `command`. Everything else takes
+   * `queryBounds` per call, but the driver drops a socket timeout given to
+   * `command` and sends one given to `createCollection` to the server, which
+   * refuses it. The extra client is closed as soon as `op` settles.
+   *
+   * Its callers create and modify collections, write users and roles, and set
+   * the profiler. `killOp` must not use it: with a long enough socket timeout
+   * `op` runs in the pool, where a kill can queue behind the op it targets.
+   */
+  outlasting<T>(limitMs: number, db: Db, op: (db: Db) => Promise<T>): Promise<T>;
 }
 
 export class MongoPool extends EventEmitter {
@@ -348,7 +362,7 @@ export class MongoPool extends EventEmitter {
     }
     const existing = this.entries.get(id);
     if (existing?.status === 'connected' && existing.client) return existing.client;
-    if (existing?.connectPromise) return existing.connectPromise;
+    // Joins a connect already in flight.
     return this.connect(id).then((r) => {
       if (r.status !== 'connected') {
         throw new SystemError(
@@ -468,6 +482,34 @@ export class MongoPool extends EventEmitter {
     });
   }
 
+  /**
+   * The client one script run or one shell session works through (X18 §6.2).
+   * Built like the control client and never entered in `entries`; the caller
+   * owns it and closes it when the run or the session ends.
+   *
+   * It never closes a socket for being silent. A server is silent while it
+   * works, so the Connection's socket timeout would report a slow write as
+   * failed when it had gone through. What ends a call instead is the end of the
+   * run or session, which closes this client and every socket in it. A server
+   * that stopped answering is noticed by the driver's own monitoring, here and
+   * on the pooled client, whose loss ends the run or session.
+   *
+   * It takes a client because the driver has no per-call way to do this:
+   * `Db.command` keeps a fixed list of options and drops `socketTimeoutMS`.
+   */
+  async openScriptClient(id: string, signal: AbortSignal): Promise<MongoClient> {
+    // The Connection's own pool size, so a script can run as much at once as it asks for there.
+    const maxPoolSize = this.repo.findById(id)?.advanced.maxPoolSize ?? 1;
+    try {
+      return await this.openOwnClient(id, maxPoolSize, 'script client', signal, { socketTimeoutMS: 0 });
+    } catch (err) {
+      if (err instanceof AppError) throw err;
+      // Reported the way a failed connect of the pooled client is.
+      const cls = classifyMongoError(err);
+      throw new SystemError('DB_ERROR', cls.message, { errorCode: cls.code });
+    }
+  }
+
   private async openOwnClient(
     id: string,
     maxPoolSize: number,
@@ -513,10 +555,33 @@ export class MongoPool extends EventEmitter {
     return {
       db: (dbName?: string) => this.getDbInternal(id, dbName),
       client: () => this.getClientInternal(id),
+      outlasting: async (limitMs, db, op) => {
+        const own = db.client.options.socketTimeoutMS;
+        const { socketTimeoutMS } = queryBounds(limitMs, own);
+        if (socketTimeoutMS === own) return op(db);
+        const client = await this.openOwnClient(id, 1, 'long-wait client', undefined, { socketTimeoutMS });
+        try {
+          return await op(client.db(db.databaseName));
+        } finally {
+          await client.close().catch((err: unknown) => {
+            this.log?.warn('mongo', 'close failed (long-wait client)', { connectionId: id, err: String(err) });
+          });
+        }
+      },
     };
   }
 
   async connect(id: string): Promise<ConnectionRuntime> {
+    // Reuse an in-flight connect only when the entry is still actually
+    // 'connecting'. After a Cancel the status flipped to 'disconnected' but
+    // the old connectPromise may still be settling; awaiting it would make a
+    // fresh connect attempt return the dying one's status.
+    const joined = this.entries.get(id);
+    if (joined?.connectPromise && joined.status === 'connecting') {
+      // Its failure is in the status, which is how the first caller hears of it.
+      await joined.connectPromise.catch(() => {});
+      return this.status(id);
+    }
     const conn = this.repo.findById(id);
     if (!conn) throw new NotFoundError(`connection ${id} not found`);
     this.closedByUser.delete(id);
@@ -540,15 +605,6 @@ export class MongoPool extends EventEmitter {
       entry = { status: 'disconnected' };
       this.entries.set(id, entry);
     }
-    // Reuse an in-flight connect only when the entry is still actually
-    // 'connecting'. After a Cancel the status flipped to 'disconnected' but
-    // the old connectPromise may still be settling; awaiting it would make a
-    // fresh connect attempt return the dying one's status.
-    if (entry.connectPromise && entry.status === 'connecting') {
-      await entry.connectPromise;
-      return this.status(id);
-    }
-
     // Stake this attempt's claim on the entry before anything async runs. Every
     // write below is gated on still holding it, so a superseded attempt settling
     // late is inert rather than destructive. The map lookup is part of the
@@ -558,9 +614,11 @@ export class MongoPool extends EventEmitter {
     entry.connectGen = gen;
     const isCurrent = () => this.entries.get(id) === entry && entry.connectGen === gen;
 
+    let opened: MongoClient | undefined;
     const run = async (): Promise<MongoClient> => {
       const { uri, opts } = this.connectArgs(id, conn);
       const client = this.clientFactory(uri, opts);
+      opened = client;
       this.attachDriverEventListeners(client, id);
       // Reconnecting on an id that already holds a client (edit-reconnect,
       // error-retry, or just re-clicking an already-connected row post-#504)
@@ -624,6 +682,11 @@ export class MongoPool extends EventEmitter {
     this.emit('status', this.status(id));
     entry.connectPromise = run()
       .catch((err) => {
+        // Whatever failed, nothing else will ever close this client: left open,
+        // its monitor would keep reconnecting. Not awaited, as a close can hang.
+        void opened?.close().catch((closeErr: unknown) => {
+          this.log?.warn('mongo', 'close failed (failed connect)', { connectionId: id, err: String(closeErr) });
+        });
         const cls = classifyMongoError(err);
         // Only touch the entry while we still own it. A retry started after a
         // Cancel owns it instead, and both the client clear and the status

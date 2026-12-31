@@ -36,7 +36,7 @@ function write(builder: BuilderState, entries: Entry[]): BuilderState {
   const doc: Record<string, unknown> = {};
   for (const [k, v] of entries) ownSet(doc, k, v);
   const text = ejsonStringifyReadable(doc);
-  // Stryker disable next-line ConditionalExpression,BlockStatement: a guard that cannot fire. Keys are written as quoted JSON strings and values come from an already parsed projection or are 0/1, and a probe of fourteen awkward keys (spaces, quotes, `$`, `__proto__`, newlines, empty) all produced text the rule accepts
+  // Stryker disable next-line ConditionalExpression,BlockStatement: a guard no caller reaches: a name like `$date`, whose text would read as an EJSON value, is refused before it gets here (`pathRefusal`). Other keys are written as quoted JSON strings and values come from an already parsed projection or are 0/1, and a probe of fourteen awkward keys (spaces, quotes, `$`, `__proto__`, newlines, empty) all produced text the rule accepts
   if (!isRawProjection(text)) {
     // Stryker disable next-line StringLiteral,CallExpression: the throw of the same unreachable guard
     throw new Error(`Projection writer produced text the raw projection rule refuses: ${text}`);
@@ -239,7 +239,12 @@ export function migrateHiddenColumns(state: CollectionTabState): CollectionTabSt
   const info = projectionMode(state.builder);
   if (info.mode === 'invalid') return state;
   let builder = state.builder;
-  for (const field of hidden) builder = toggleProjectionField(withoutOperatorsOn(builder, field), field, false, hidden);
+  for (const field of hidden) {
+    // The list held top-level names, so one with a dot is a field literally
+    // named that; an exclusion of it would trim the nested field instead.
+    if (field.includes('.')) continue;
+    builder = toggleProjectionField(withoutOperatorsOn(builder, field), field, false, hidden);
+  }
   // A field the projection still returns after all that could not be written
   // into it; keeping it listed keeps the user's choice rather than showing a
   // field they hid.

@@ -16,7 +16,7 @@ import {
   makeReader,
   makeCountingReader,
 } from '../helpers/mongo';
-import { startMongoMemoryServer } from '../helpers/startMongoMemoryServer';
+import { retryPortInUse, startMongoMemoryServer } from '../helpers/startMongoMemoryServer';
 
 const validConnectionInput: ConnectionInput = {
   name: 'Unreadable',
@@ -532,7 +532,7 @@ describe('MongoPool', () => {
       }, 60_000);
 
       it('reports ReplicaSet on connect, serverInfo and probe', async () => {
-        replSet = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
+        replSet = await retryPortInUse(() => MongoMemoryReplSet.create({ replSet: { count: 1 } }));
         const rsHp = uriToHostPort(replSet.getUri());
         tmp = createTempDb();
         vault = new SecretsVault(tmp.db, createSafeStorageMock());
@@ -998,6 +998,58 @@ describe('MongoPool', () => {
       // No 'connected' event for a connection nobody can use.
       expect(events).toEqual(['connecting', 'disconnected']);
       expect(fake.closed).toBe(true);
+    });
+  });
+
+  describe('a connection lost before the connect finished', () => {
+    function setup() {
+      tmp = createTempDb();
+      vault = new SecretsVault(tmp.db, createSafeStorageMock());
+      const lost = Object.assign(new Error('read ECONNRESET'), { name: 'MongoServerSelectionError' });
+      const attempts: { closed: boolean; fail: () => void }[] = [];
+      const pool = new MongoPool({
+        repo: makeReader([makeConnection('c1', hp)]),
+        vault,
+        clientFactory: () => {
+          let fail!: () => void;
+          const buildInfo = new Promise((_, reject) => {
+            fail = () => reject(lost);
+          });
+          const attempt = { closed: false, fail };
+          attempts.push(attempt);
+          return {
+            connect: async () => {},
+            close: async () => {
+              attempt.closed = true;
+            },
+            on: () => {},
+            db: () => ({ command: () => buildInfo }),
+          } as unknown as import('mongodb').MongoClient;
+        },
+      });
+      return { pool, attempts };
+    }
+
+    // A client left open keeps its sockets, and its monitor reconnects forever.
+    it('closes the client it opened', async () => {
+      const { pool, attempts } = setup();
+      const connecting = pool.connect('c1');
+      await vi.waitFor(() => expect(attempts).toHaveLength(1));
+      attempts[0]!.fail();
+      expect(await connecting).toMatchObject({ status: 'error', errorCode: 'TIMEOUT' });
+      expect(attempts[0]!.closed).toBe(true);
+    });
+
+    it('answers a second connect and a waiting read as it answers the first', async () => {
+      const { pool, attempts } = setup();
+      const first = pool.connect('c1');
+      const second = pool.connect('c1');
+      const read = pool.readDb('c1', 'admin').catch((e: unknown) => e);
+      await vi.waitFor(() => expect(attempts).toHaveLength(1));
+      attempts[0]!.fail();
+      expect(await second).toEqual(await first);
+      expect(await read).toMatchObject({ code: 'DB_ERROR', message: 'read ECONNRESET', details: { errorCode: 'TIMEOUT' } });
+      expect(attempts).toHaveLength(1);
     });
   });
 

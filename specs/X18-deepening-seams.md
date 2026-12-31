@@ -20,9 +20,11 @@ Neither is a rewrite. In both cases the logic is already correct and already dee
 what is missing is the seam that makes applying it the only path rather than a
 remembered step.
 
-This spec does not change any user-visible behaviour. Every acceptance criterion
-below is a statement about structure or about a test, with one exception —
-§5, a live defect found while gathering the evidence.
+Apart from three defects, this spec does not change any user-visible behaviour,
+and every acceptance criterion below is a statement about structure or about a
+test. The exceptions are §5, a live defect found while gathering the evidence,
+and §6.1 and §6.2, where a Connection's Socket timeout ended an operation the
+server went on to finish.
 
 ## Scope
 
@@ -518,6 +520,105 @@ in the same diff.
 - Each of the previously-unbounded methods is bounded, and a test asserts it.
 - The bound is overridable per call for the operations that legitimately need
   longer, and each override says why.
+
+### 6.1 The Connection's Socket timeout must not end an operation first
+
+`maxTimeMS` is only what ends an operation if the client is still listening when it
+expires. The driver closes a socket that has been silent for the Connection's Socket
+timeout (30 s by default), and a server is silent while it works. A bulk update given
+120 s was therefore reported as a dropped connection after 30, and the server
+finished it anyway: the user was told that a write had failed when it had not.
+
+`queryBounds(limitMs, connectionSocketTimeoutMs)` in `electron/mongo/timeouts.ts`
+returns both driver options for one call: `maxTimeMS`, and a `socketTimeoutMS` of the
+limit plus 5 s, or the Connection's own value when that is longer. A Connection value
+of 0, which the driver reads as no timeout, stays 0. The Connection's setting itself is
+never changed, so it still decides for every call that does not pass these options,
+except the calls of a script or the shell (§6.2).
+
+- **Writes.** Every `DocumentService` write, every write Undo makes, an import's
+  inserts, building or dropping an index, renaming a collection, and dropping a
+  collection or a database.
+- **Reads that take many batches.** `query:export`, the Pre-images and Post-images a bulk
+  write captures, the documents Undo compares before it deletes, and a find page, an
+  aggregation's rows or its per-stage samples that pass the server's 16 MB reply size. The
+  driver gives a per-call `socketTimeoutMS` to a cursor's first batch only, so
+  `boundEveryBatch` (`electron/mongo/cursorBounds.ts`) also sets it on the cursor's
+  internal options, from which the driver builds each `getMore`. That relies on a driver internal, and the
+  slow-second-batch tests are what catch a driver release that changes it. `updateOne`'s
+  Pre-image is one document, so the per-call value is enough.
+- **Creating a collection or a view, `collMod`, writing users and roles, and setting the
+  profiler level.** Neither driver call behind these can carry the value: `command` drops
+  it, and `createCollection` sends it to the server, which refuses the command.
+  `WriteGrant.outlasting` runs them on a client of their own, built like the control client
+  (A04) and closed as soon as the operation settles, and only when the Connection's Socket
+  timeout is too short. At the default 30 s nothing extra is opened.
+  `killOp` stays on its control client (ADR 0005), because in the pool it could queue
+  behind the operation it is meant to stop.
+
+An export does not use a client of its own because it can run for minutes, and would then
+need its own handling for Disconnect. The operations above that do are over in seconds.
+
+Acceptance criteria:
+
+- Each operation above, when slower than the Socket timeout but inside its own limit,
+  reports its real result (`tests/integration/socket-timeout.spec.ts`).
+- An export whose second batch is slower than the Socket timeout writes every document.
+- A find page or an aggregation over 16 MB whose second batch is slower than the Socket
+  timeout returns every row, and stops as `TIMEOUT` once its batches together pass the
+  query time limit.
+- A slow Pre-image or Post-image read keeps its write undoable.
+- The extra client is opened only for a short Socket timeout, and is closed whether the
+  operation succeeds or fails.
+- A user's password reaches no log line and no error through that client.
+
+### 6.2 Scripts and the shell
+
+A script or shell call has no limit of its own to derive a socket timeout from: the
+run's Timeout, or the end of the shell session, is what ends it. So each run and each
+session works through a client of its own, `MongoPool.openScriptClient`, whose
+`socketTimeoutMS` is 0, and closes it at the end.
+
+**Why a client and not a per-call value.** The driver has no per-call way to cover the
+script surface. `Db.command` and `Admin.command` build their options from a fixed list
+and drop `socketTimeoutMS`, so `runCommand` could not be fixed at all, and a cursor's
+`getMore` needs the internal that §6.1 uses for the export. The rest would need a table
+of every method and its options slot, where a missed one fails silently. A client also
+injects nothing into a call: `dbProxy`, its read-only guard and the options a script can
+set are untouched.
+
+**Why 0 is safe.** Closing the client destroys its sockets, so a call that takes no
+abort signal cannot outlive the run. On the shared pool it would have held one of the
+user's connections for as long as the server took. Run limit plus 5 s was the
+alternative for scripts; the client is already closed by then, so it would change nothing.
+
+**A server that vanishes without closing.** A shell line has no limit, so something else
+has to end the wait. Three things do:
+
+- The driver's monitor on this client. Its heartbeat gives up after the Connection's
+  Connect timeout, plus 10 s when the server streams them, and the driver then closes
+  every socket in use to that server.
+- The pooled client's monitor, the same way. With no server left, the Connection is
+  marked lost 5 s later, which ends the run or session.
+- TCP keepalive, which the driver turns on for every socket after 120 s of silence. It is
+  what notices when only the one socket is dead, or when there is no heartbeat timeout: a
+  Connect timeout of 0, or a load-balanced deployment, which the driver does not monitor.
+  The operating system decides how many probes it takes, usually several minutes.
+
+**Every Connection gets one**, also one whose Socket timeout is 0 or already long enough.
+Sharing the pooled client there would save the connect, and would let a stopped
+`runCommand` or index build go on holding a pooled connection.
+
+**What it costs.** One connect and login per run or session, and the monitoring
+connections of one more client while it is open. ADR 0014 has the measurements.
+
+Acceptance criteria (`tests/integration/script-socket-timeout.spec.ts`):
+
+- A script or shell call slower than the Socket timeout returns its real result: a
+  write, a read whose later batch is slow, and a call that takes no abort signal.
+- Stopping a run, disconnecting, or ending a session during such a call answers at once
+  and closes the client's connections, also when the call holds the only one.
+- A Disconnect, a read-only flip or a quit while a shell is starting leaves no client open.
 
 ## 7. Error classification on the handle
 

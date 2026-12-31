@@ -76,6 +76,30 @@ export function isMaxTimeMSExpired(err: unknown): boolean {
   return (err as { codeName?: unknown } | null)?.codeName === 'MaxTimeMSExpired';
 }
 
+/**
+ * How the driver names an operation whose connection went away: the network
+ * dropped it, another operation's failure cleared the pool it waited on, or the
+ * user disconnected while it ran. A write among them may have landed, which
+ * only NETWORK tells the renderer.
+ *
+ * Finding no server belongs here too: on a replica set the driver sends a write
+ * again after a lost connection, and when no server is left it throws this in
+ * place of the first failure.
+ */
+const CONNECTION_LOST: ReadonlySet<string | undefined> = new Set([
+  'MongoNetworkError',
+  'MongoNetworkTimeoutError',
+  'MongoClientClosedError',
+  'MongoTopologyClosedError',
+  'MongoExpiredSessionError',
+  'MongoNotConnectedError',
+  'MongoServerClosedError',
+  'MongoPoolClosedError',
+  'MongoPoolClearedError',
+  'PoolClearedOnNetworkError',
+  'MongoServerSelectionError',
+]);
+
 export function classifyMongoOpError(
   err: unknown,
   extraDetails?: Record<string, unknown>,
@@ -87,14 +111,20 @@ export function classifyMongoOpError(
     message?: string;
     name?: string;
     errInfo?: unknown;
+    errorResponse?: { name?: string };
   };
   const msg = e.message ?? String(err);
   const withExtra = (details?: Record<string, unknown>): Record<string, unknown> | undefined =>
     extraDetails ? { ...details, ...extraDetails } : details;
 
   if (e.codeName === 'MaxTimeMSExpired') return new SystemError('TIMEOUT', msg, withExtra());
-  if (e.name === 'MongoNetworkError' || e.name === 'MongoNetworkTimeoutError') {
-    return new SystemError('NETWORK', msg, withExtra());
+  // A bulk write (`insertMany`, `bulkWrite`) rethrows a lost connection as a
+  // `MongoBulkWriteError`, which keeps the driver's own error here.
+  const thrownName = e.name === 'MongoBulkWriteError' ? e.errorResponse?.name : e.name;
+  if (CONNECTION_LOST.has(thrownName)) {
+    // The batch in flight may have landed, so a count of zero is not "nothing
+    // was inserted": leave it out rather than report it.
+    return new SystemError('NETWORK', msg, extraDetails?.insertedCount === 0 ? undefined : withExtra());
   }
   if (e.codeName === 'Unauthorized' || e.code === 13) {
     return new SystemError('UNAUTHORIZED', msg, withExtra());
@@ -255,4 +285,17 @@ export function classifyMongoError(
   }
 
   return { code: 'UNKNOWN', message: msg };
+}
+
+/** The server's code for an operation that ran past its `maxTimeMS`. */
+const MAX_TIME_MS_EXPIRED = 50;
+
+/**
+ * Throws TIMEOUT for an explain the time limit cut short. The server answers
+ * such an explain with `ok: 1` and the counts it had reached, which would read
+ * as the whole query's (a pipeline it cannot push down throws instead).
+ */
+export function assertExplainFinished(plan: { executionStats?: { errorCode?: unknown; errorMessage?: unknown } }): void {
+  const stats = plan.executionStats;
+  if (stats?.errorCode === MAX_TIME_MS_EXPIRED) throw new SystemError('TIMEOUT', String(stats.errorMessage));
 }

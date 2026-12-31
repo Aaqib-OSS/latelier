@@ -1,6 +1,6 @@
 import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from 'vitest';
 import { Double, Int32, Long } from 'bson';
-import { Collection, Db, MongoServerError, type Document } from 'mongodb';
+import { AggregationCursor, Collection, Db, MongoServerError, type Document } from 'mongodb';
 import type { Stage } from '@shared/types';
 import { MongoPool } from '../../electron/mongo/MongoPool';
 import { AggregationService } from '../../electron/mongo/AggregationService';
@@ -167,6 +167,55 @@ describe('AggregationService', () => {
         allowWrite: true,
       }),
     ).rejects.toMatchObject({ code: 'VALIDATION' });
+  });
+
+  it('a run cut at its limit is read in one batch', async () => {
+    const client = await pool.write(connId).client();
+    const probe = client.db('agg_one_batch');
+    await probe.dropDatabase();
+    await probe.collection('rows').insertMany(Array.from({ length: 12 }, (_, n) => ({ n })));
+    // Only the first batch waits on the socket as long as the time limit allows.
+    await probe.command({ profile: 2 });
+    try {
+      const res = await svc.run({
+        connectionId: connId,
+        dbName: 'agg_one_batch',
+        collection: 'rows',
+        stages: [{ id: 1, op: '$match', body: '{}', enabled: true }],
+        limit: 5,
+      });
+      expect(res.hasMore).toBe(true);
+      const seen = await probe.collection('system.profile').find({ ns: 'agg_one_batch.rows' }).toArray();
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen.filter((op) => op.op === 'getmore')).toEqual([]);
+    } finally {
+      await probe.command({ profile: 0 });
+      await probe.dropDatabase();
+    }
+  });
+
+  it.each([
+    ['exactly the row limit', 5, false],
+    ['one row more than the limit', 4, true],
+    ['fewer rows than the limit', 6, false],
+  ])('run reports hasMore from whether rows were cut: %s', async (_case, limit, hasMore) => {
+    const record = vi.spyOn(RecentQueryService.prototype, 'recordAggregation');
+    try {
+      // The seed holds five documents.
+      const res = await svc.run({
+        connectionId: connId,
+        dbName,
+        collection: collName,
+        stages: [{ id: 1, op: '$match', body: '{}', enabled: true }],
+        limit,
+      });
+      const shown = Math.min(limit, 5);
+      expect(res.hasMore).toBe(hasMore);
+      expect(JSON.parse(res.rowsJson)).toHaveLength(shown);
+      expect(record).toHaveBeenCalledWith(expect.anything(), expect.any(Number), shown);
+    } finally {
+      record.mockRestore();
+    }
   });
 
   it('previewUpToStage returns a capped sample', async () => {
@@ -355,6 +404,83 @@ describe('AggregationService', () => {
       facetSpy.mockRestore();
       sepSpy.mockRestore();
     }
+  });
+
+  // X01 §4 — Query time limit decides when a run stops, not the Connection's
+  // Socket timeout, which is shorter than the limit here.
+  describe('query time limit', () => {
+    const shortId = 'agg-conn-short-socket';
+    const slowColl = 'time_limit_source';
+    // Only the last four of 110 documents are slow (2 s together), so rows
+    // read in the default batches of 101 would wait on their second one.
+    const slow: Stage = {
+      id: 1,
+      op: '$match',
+      body: JSON.stringify({
+        $expr: { $function: { body: 'function(n) { if (n > 105) sleep(500); return true; }', args: ['$n'], lang: 'js' } },
+      }),
+      enabled: true,
+    };
+    const target = { connectionId: shortId, dbName, collection: slowColl };
+    let shortPool: MongoPool;
+    let limitMs: number;
+    let limitedSvc: AggregationService;
+
+    beforeAll(async () => {
+      const uri = new URL(getSharedMongoUri());
+      const conn = makeConnection(
+        shortId,
+        { host: uri.hostname, port: Number(uri.port) },
+        { advanced: { ...slowWriteAdvanced, socketTimeoutMs: 1000 } },
+      );
+      shortPool = new MongoPool({
+        repo: makeReader([conn]),
+        vault: { get: () => null } as unknown as import('../../electron/secrets/SecretsVault').SecretsVault,
+      });
+      const recent = { recordAggregation: async () => {} } as unknown as RecentQueryService;
+      limitedSvc = new AggregationService(shortPool, recent, undefined, () => limitMs);
+      const db = (await pool.write(connId).client()).db(dbName);
+      await db.collection(slowColl).deleteMany({});
+      await db.collection(slowColl).insertMany(Array.from({ length: 110 }, (_, n) => ({ n })));
+    });
+    beforeEach(() => {
+      limitMs = 25_000;
+    });
+    afterAll(async () => {
+      await shortPool.disconnectAll();
+    });
+
+    it('a run slower than the Socket timeout but inside the limit returns every row and count', async () => {
+      const res = await limitedSvc.run({ ...target, stages: [slow] });
+      expect(JSON.parse(res.rowsJson)).toHaveLength(110);
+      // The per-stage pass turns its own failures into 0, so this proves it was not cut either.
+      expect(res.stageCounts).toEqual({ 1: 110 });
+    }, 40_000);
+
+    it('a write slower than the Socket timeout but inside the limit reports that it landed', async () => {
+      const out = 'time_limit_out';
+      const res = await limitedSvc.run({
+        ...target,
+        stages: [slow, { id: 2, op: '$out', body: JSON.stringify(out), enabled: true }],
+        allowWrite: true,
+      });
+      expect(res.rowsJson).toBe('[]');
+      const db = (await pool.write(connId).client()).db(dbName);
+      expect(await db.collection(out).countDocuments({})).toBe(110);
+    }, 40_000);
+
+    it('an explain slower than the Socket timeout but inside the limit returns its plan', async () => {
+      const { plan } = await limitedSvc.explain({ ...target, stages: [slow], verbosity: 'executionStats' });
+      expect(JSON.stringify(plan)).toContain('"executionSuccess":true');
+    }, 40_000);
+
+    it('a change of the limit applies to the next run, which stops as TIMEOUT', async () => {
+      limitMs = 1500;
+      await expect(limitedSvc.run({ ...target, stages: [slow] })).rejects.toMatchObject({ code: 'TIMEOUT' });
+      await expect(
+        limitedSvc.explain({ ...target, stages: [slow], verbosity: 'executionStats' }),
+      ).rejects.toMatchObject({ code: 'TIMEOUT' });
+    }, 40_000);
   });
 
   it('caps every aggregate() call with maxTimeMS', async () => {
@@ -597,6 +723,13 @@ describe('AggregationService', () => {
    * its comment through `currentOp`/`killOp`. When that is refused, the write
    * runs to completion and reports completed, never "cancelled".
    */
+  // JavaScript has no `x`, and the driver reads a stored `s` as `g`.
+  it('explain takes a regex with options JavaScript lacks', async () => {
+    const stages = [{ id: 1, op: '$match' as const, body: '{"s":{"$regularExpression":{"pattern":"a b","options":"sx"}}}', enabled: true }];
+    const { plan } = await svc.explain({ connectionId: connId, dbName, collection: 'orders', stages, verbosity: 'queryPlanner' });
+    expect(JSON.stringify(plan)).toContain('"$options":"sx"');
+  });
+
   describe('cancel mid-pipeline', () => {
     const cancelDb = 'aggcancel';
     const slowColl = 'slow_src';
@@ -692,6 +825,104 @@ describe('AggregationService', () => {
       await (await db()).dropDatabase();
     });
 
+    it('a cancelled explain rejects at once, stops working on the server and frees its token', async () => {
+      const token = 'cancel-explain';
+      const active = (svc as unknown as { active: Map<string, unknown> }).active;
+      const explain = svc
+        .explain({
+          connectionId: connId,
+          dbName: cancelDb,
+          collection: slowColl,
+          stages: [slowMatch],
+          // The one below it only plans; this one runs the pipeline.
+          verbosity: 'executionStats',
+          cancelToken: token,
+        })
+        .catch((e: unknown) => e);
+      await untilAggregateRunning(15_000);
+      const t0 = Date.now();
+      svc.cancel(token);
+      const err = await explain;
+      const elapsed = Date.now() - t0;
+
+      expect(err).toMatchObject({ code: 'TIMEOUT', message: 'cancelled' });
+      // The uncancelled explain takes ~4.5s from here.
+      expect(elapsed).toBeLessThan(2500);
+      expect(await untilNoAggregate(3000)).toBe(0);
+      expect(active.has(token)).toBe(false);
+    });
+
+    it('an explain cancelled while its Connection is still opening never reaches the server', async () => {
+      const token = 'cancel-explain-connect';
+      const sent = vi.spyOn(AggregationCursor.prototype, 'explain');
+      const readDb = pool.readDb.bind(pool);
+      const opening = vi.spyOn(pool, 'readDb').mockImplementationOnce(async (...args) => {
+        const handle = await readDb(...args);
+        svc.cancel(token);
+        return handle;
+      });
+      try {
+        await expect(
+          svc.explain({
+            connectionId: connId,
+            dbName: cancelDb,
+            collection: slowColl,
+            stages: [slowMatch],
+            verbosity: 'executionStats',
+            cancelToken: token,
+          }),
+        ).rejects.toMatchObject({ code: 'TIMEOUT', message: 'cancelled' });
+        expect(sent).not.toHaveBeenCalled();
+      } finally {
+        opening.mockRestore();
+        sent.mockRestore();
+      }
+    });
+
+    it('a cancelled explain on a read-only connection sends no kill and still reports the cancel', async () => {
+      const token = 'cancel-explain-read-only';
+      const readOnly = vi.spyOn(pool, 'isReadOnly').mockReturnValue(true);
+      const control = vi.spyOn(pool, 'openControlClient');
+      const sent = vi.spyOn(AggregationCursor.prototype, 'explain');
+      try {
+        const explain = svc
+          .explain({
+            connectionId: connId,
+            dbName: cancelDb,
+            collection: slowColl,
+            stages: [slowMatch],
+            verbosity: 'executionStats',
+            cancelToken: token,
+          })
+          .catch((e: unknown) => e);
+        await vi.waitFor(() => expect(sent).toHaveBeenCalled());
+        svc.cancel(token);
+        expect(await explain).toMatchObject({ code: 'TIMEOUT', message: 'cancelled' });
+        expect(control).not.toHaveBeenCalled();
+      } finally {
+        readOnly.mockRestore();
+        control.mockRestore();
+        sent.mockRestore();
+      }
+    });
+
+    it('an explain that ends without a cancel frees its token', async () => {
+      const active = (svc as unknown as { active: Map<string, unknown> }).active;
+      const base = { connectionId: connId, dbName: cancelDb, collection: slowColl, verbosity: 'queryPlanner' as const };
+      await svc.explain({ ...base, stages: [slowMatch], cancelToken: 'explain-ok' });
+      await expect(
+        svc.explain({
+          ...base,
+          stages: [{ id: 1, op: '$match', body: '{"$nope":1}', enabled: true }],
+          cancelToken: 'explain-refused',
+        }),
+      ).rejects.toThrow('$nope');
+      await expect(
+        svc.explain({ ...base, connectionId: 'no-such-connection', stages: [slowMatch], cancelToken: 'explain-unopened' }),
+      ).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect([...active.keys()].filter((k) => k.startsWith('explain-'))).toEqual([]);
+    });
+
     it('a cancelled read pipeline rejects at once and stops working on the server', async () => {
       const token = 'cancel-read-mid-pipeline';
       const run = svc
@@ -719,7 +950,7 @@ describe('AggregationService', () => {
       const err = await run;
       const elapsed = Date.now() - t0;
 
-      expect(err).toMatchObject({ message: 'cancelled' });
+      expect(err).toMatchObject({ code: 'TIMEOUT', message: 'cancelled' });
       // The uncancelled read takes ~4.5s from here.
       expect(elapsed).toBeLessThan(2500);
       // Without the signal on the main aggregate or on the instrumentation
@@ -755,6 +986,7 @@ describe('AggregationService', () => {
 
       const err = await run;
       expect(err).toMatchObject({
+        code: 'TIMEOUT',
         message: 'cancelled',
         details: { writeStageOp: '$out', partialWrite: false },
       });
@@ -801,6 +1033,7 @@ describe('AggregationService', () => {
         // A `currentOp` on the write's own pool would wait for the write to
         // finish, and the run would come back completed instead.
         expect(await run).toMatchObject({
+          code: 'TIMEOUT',
           message: 'cancelled',
           details: { writeStageOp: '$out', partialWrite: false },
         });
@@ -840,6 +1073,7 @@ describe('AggregationService', () => {
 
       const err = await run;
       expect(err).toMatchObject({
+        code: 'TIMEOUT',
         message: 'cancelled',
         details: { writeStageOp: '$merge', partialWrite: true },
       });
@@ -879,7 +1113,7 @@ describe('AggregationService', () => {
       expect(await (await db()).collection(target).countDocuments()).toBe(docCount);
       expect(warn).toHaveBeenCalledWith(
         'agg',
-        'could not stop the write on the server; it runs to completion',
+        'could not stop the operation on the server; it runs to completion',
         { message: 'not authorized' },
       );
     });
@@ -1001,7 +1235,7 @@ describe('AggregationService — cancel during connection setup', () => {
       write: () => ({
         db: async () => {
           await connected;
-          return { collection: () => ({ aggregate }) };
+          return { client: { options: {} }, collection: () => ({ aggregate }) };
         },
         client: async () => {
           throw new Error('not used');
@@ -1009,7 +1243,7 @@ describe('AggregationService — cancel during connection setup', () => {
       }),
       readDb: async () => {
         await connected;
-        return { collection: () => ({ aggregate }) };
+        return { client: { options: {} }, collection: () => ({ aggregate }) };
       },
     } as unknown as MongoPool;
 
@@ -1155,10 +1389,10 @@ describe('AggregationService.runningCount', () => {
       if (outcome === 'reject') throw new Error('boom');
       return [];
     };
-    const coll = { aggregate: () => ({ toArray }) };
+    const coll = { aggregate: () => ({ toArray, cursorOptions: {} }) };
     const pool = {
       isReadOnly: () => false,
-      readDb: async () => ({ collection: () => coll }),
+      readDb: async () => ({ client: { options: {} }, collection: () => coll }),
     } as unknown as MongoPool;
     const svc = new AggregationService(pool, new RecentQueryService(new RecentQueryRepo(tmp.db, createTempCipher())));
     return { svc, finish, started };

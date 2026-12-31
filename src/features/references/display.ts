@@ -1,5 +1,8 @@
+import { ownGet } from '../../utils/ownProperty';
 import type { ReferenceRule } from '@shared/types';
-import { toDisplayValue } from '../../utils/displayValue';
+import type { TimeZone } from '../../utils/dateTime';
+import { ejsonStringify } from '../../utils/ejson';
+import { shownText, toDisplayValue } from '../../utils/displayValue';
 
 /** Unique per push so re-clicking the same ref still stacks. */
 export function makeFrameId(rule: ReferenceRule): string {
@@ -20,23 +23,25 @@ export function isSameReferenceTarget(
   if (frame.rule.id !== rule.id) return false;
   // A shared rule has one id across a Family's members, so the same rule and value on another Connection is another document.
   if (frame.connectionId !== undefined && connectionId !== undefined && frame.connectionId !== connectionId) return false;
-  return JSON.stringify(frame.value) === JSON.stringify(value);
+  return ejsonStringify(frame.value) === ejsonStringify(value);
 }
 
 /**
  * Expand `{field.path}` placeholders in a display template against a resolved
- * (EJSON-encoded) document. Missing paths render as empty.
+ * (EJSON-encoded) document. Missing paths render as empty,
+ * dates in `timeZone`.
  */
 export function renderDisplayTemplate(
   template: string,
   doc: Record<string, unknown>,
+  timeZone: TimeZone,
 ): string {
   return template.replace(/\{([^{}]+)\}/g, (_, path: string) => {
     const parts = path.split('.');
     let current: unknown = doc;
     for (const p of parts) {
       if (current === null || typeof current !== 'object') return '';
-      current = (current as Record<string, unknown>)[p];
+      current = ownGet(current as Record<string, unknown>, p);
     }
     if (current === null || current === undefined) return '';
     if (typeof current === 'object') {
@@ -48,7 +53,7 @@ export function renderDisplayTemplate(
       if (dv.type === 'object' || dv.type === 'array' || dv.type === 'binary') {
         return JSON.stringify(current);
       }
-      return dv.display;
+      return shownText(dv, timeZone);
     }
     return String(current);
   });

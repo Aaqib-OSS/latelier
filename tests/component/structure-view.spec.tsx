@@ -658,11 +658,27 @@ describe('StructureView — schema rows', () => {
 
     await userEvent.click(await screen.findByRole('button', { name: 'Actions for items.qty' }));
     await userEvent.click(await screen.findByRole('menuitem', { name: 'Filter by this field' }));
-    expect(onFilterField).toHaveBeenCalledWith('items.qty');
+    expect(onFilterField).toHaveBeenCalledWith('items.qty', undefined);
 
     await userEvent.click(screen.getByRole('button', { name: 'Actions for items.qty' }));
     await userEvent.click(await screen.findByRole('menuitem', { name: 'Create index on this field' }));
     expect(await screen.findByDisplayValue('items.qty')).toBeTruthy();
+  });
+
+  it.each([
+    ['the literal field only', [['a.b']], true],
+    ['the literal and the nested field', [['a.b'], ['a', 'b']], false],
+  ])('Create index on a row that stands for %s (#1055)', async (_, segmentations, disabled) => {
+    mock();
+    const entry = { path: 'a.b', frequency: 1, types: { number: 1 }, segmentations };
+    renderStructure({ ...state, entries: [entry] });
+
+    await userEvent.click(await screen.findByRole('button', { name: 'Actions for a.b' }));
+    const item = await screen.findByRole<HTMLButtonElement>('menuitem', { name: 'Create index on this field' });
+    expect(item.disabled).toBe(disabled);
+    expect(item.title).toBe(
+      disabled ? "MongoDB can't index this field: it reads the dot in the name as nesting." : '',
+    );
   });
 
   it('offers no index creation on a view or a Read-Only Connection, only the note item', async () => {
@@ -1400,6 +1416,32 @@ describe('StructureView — review fixes', () => {
     await userEvent.click(await screen.findByRole('menuitem', { name: 'Filter by this field' }));
     await waitFor(() => expect(patch).toHaveBeenCalled());
     expect(openDocuments).toHaveBeenCalledTimes(1);
+  });
+
+  it('Filter by this field on a name holding a dot matches either field the sample held', async () => {
+    base();
+    const patch = vi.fn();
+    render(
+      <CollectionWorkspaceProvider
+        state={{ ...DEFAULT_COLLECTION_TAB_STATE, activeBuilderTab: 'Raw' } as never}
+        actions={emptyWorkspaceActions({ patch, openDocuments: vi.fn() })}
+        meta={emptyWorkspaceMeta()}
+      >
+        <StructureViewConnected
+          connectionId="c1"
+          dbName="shop"
+          collection="orders"
+          state={state([{ path: 'a.b', segmentations: [['a.b'], ['a', 'b']], frequency: 1, types: { int: 1 } }])}
+          onPatch={vi.fn()}
+        />
+      </CollectionWorkspaceProvider>,
+    );
+    await userEvent.click(await screen.findByRole('button', { name: 'Actions for a.b' }));
+    await userEvent.click(await screen.findByRole('menuitem', { name: 'Filter by this field' }));
+    await waitFor(() => expect(patch).toHaveBeenCalled());
+    expect(JSON.parse(patch.mock.calls[0]![0].queryRaw as string)).toEqual({
+      $or: [{ $expr: { $ne: [{ $type: { $getField: 'a.b' } }, 'missing'] } }, { 'a.b': { $exists: true } }],
+    });
   });
 
   it('Filter by this field on a nested path adds { path: { $exists: true } }, not $eq null', async () => {

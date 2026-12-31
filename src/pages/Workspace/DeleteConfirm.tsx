@@ -1,11 +1,12 @@
 import React from 'react';
 import { Alert, Button, Code, Group, Modal, Stack, Text, TextInput } from '@mantine/core';
-import { api, getErrorMessage } from '../../api/atelier';
+import { api, getErrorMessage, mayHaveWritten } from '../../api/atelier';
 import { invalidateSampleSchemaCache } from '../../features/fieldSuggestions/sources/sampleSchemaSource';
 import { useDialogFocusReturn } from '../../hooks/useDialogFocusReturn';
 import { SubmitButton } from '../../components/SubmitButton';
-import { buildIdFilter, getDocIdText } from './views/docId';
+import { buildIdFilter, getShownDocIdText } from './views/docId';
 import { deleteTier, type DeleteSource } from './deleteMode';
+import { useTimeZone } from '../../state/timeZone';
 import { AUDIT_UNDO_DOC_LIMIT } from '../../utils/auditUndo';
 
 interface DeleteConfirmProps {
@@ -38,6 +39,9 @@ interface DeleteConfirmProps {
    *  delete-all), so the caller's one toast (Undo-bearing or plain) reports
    *  it correctly either way. */
   onDeleted: (auditId: string | undefined, message: string) => void;
+  /** Called when the delete lost its connection, so it may have landed: the
+   *  caller refreshes the grid and drops the older undo. The dialog stays open. */
+  onMaybeWritten?: () => void;
 }
 
 /**
@@ -65,12 +69,15 @@ export function DeleteConfirm({
   readOnly = false,
   onClose,
   onDeleted,
+  onMaybeWritten,
 }: DeleteConfirmProps) {
   // Also used after a completed delete: focus returns to the opener only if it
   // survived the refresh (the list that `D` was typed in does; a clicked
   // Delete button on a removed row does not, and its `focus()` is then a no-op).
   const close = useDialogFocusReturn(onClose);
+  const timeZone = useTimeZone();
   const [confirm, setConfirm] = React.useState('');
+  const [namedAtOpen] = React.useState(nameConnection);
   const [err, setErr] = React.useState<string | null>(null);
   const [loading, setLoading] = React.useState(false);
   const [countState, setCountState] = React.useState<CountState>({ status: 'pending' });
@@ -189,6 +196,7 @@ export function DeleteConfirm({
       // here too; harmless if the request was refused before touching data.
       invalidateSampleSchemaCache(connectionId, dbName, collection);
       setErr(getErrorMessage(e, 'Delete failed'));
+      if (mayHaveWritten(e)) onMaybeWritten?.();
     } finally {
       setLoading(false);
     }
@@ -201,7 +209,9 @@ export function DeleteConfirm({
   const tier = source === 'document' ? null : deleteTier({ source, count: docs.length, filterJson: matchFilterJson });
   const typed = tier === 'typed' || tier === 'typed-all';
   const ns = `${dbName}.${collection}`;
-  const where = `${ns}${nameConnection ? ` on ${connectionName}` : ''}`;
+  // Sticky: when one of two Connections closes under the dialog, a title that
+  // stopped naming this one would read as the other's collection.
+  const where = `${ns}${namedAtOpen || nameConnection ? ` on ${connectionName}` : ''}`;
   const plural = (n: number, noun: string) => `${n.toLocaleString()} ${noun}${n === 1 ? '' : 's'}`;
   const title =
     source === 'selection'
@@ -278,7 +288,7 @@ export function DeleteConfirm({
             <ul aria-label="Documents to delete" style={{ margin: 0, paddingLeft: 18, maxHeight: 160, overflowY: 'auto' }}>
               {docs.map((doc, i) => (
                 <li key={i} style={{ fontFamily: 'monospace', fontSize: 'var(--atelier-fs-xs)' }}>
-                  {getDocIdText(doc)}
+                  {getShownDocIdText(doc, timeZone)}
                 </li>
               ))}
             </ul>

@@ -1,5 +1,5 @@
 import React from 'react';
-import { ActionIcon, Tooltip, UnstyledButton } from '@mantine/core';
+import { ActionIcon, UnstyledButton } from '@mantine/core';
 import {
   List,
   useDynamicRowHeight,
@@ -10,7 +10,7 @@ import { useRovingFocus } from '../../../hooks/useRovingFocus';
 import { ContextMenu } from '../../../components/ContextMenu';
 import { isContextMenuKey, isDeleteKey, isEditKey, anchorForRow, anchorFromRect } from '../../../utils/contextMenuKey';
 import { I } from '../../../icons';
-import { isRecord, toDisplayValue, valueToClipboardText } from '../../../utils/displayValue';
+import { isRecord, shownText, toDisplayValue, valueToClipboardText } from '../../../utils/displayValue';
 import { ownGet, ownSet } from '../../../utils/ownProperty';
 import { copyToClipboard } from '../../../utils/clipboard';
 import {
@@ -28,6 +28,7 @@ import { useResultSelection } from '../resultSelection';
 import { DocFieldTree, type FieldMenuOpenPayload } from './DocFieldTree';
 import { getDocId, getFullDocId, isInlineEditableKind, reviveTableValue } from './docId';
 import { kindOf, parseAs, textOf, type FieldKind } from '../documentFieldTypes';
+import { RowTooltip } from '../../../components/RowTooltip';
 import { SelectToggle } from './SelectToggle';
 import { FullValuePopover } from './FullValuePopover';
 import { docMenuItems, fieldMenuItems, headerMenuItems } from './menuItems';
@@ -55,9 +56,11 @@ import {
   DEFAULT_COLUMN_WIDTH,
   type ResolvedColumn,
 } from './tableColumns';
+import { literalSegments, pathRefusal } from '../literalField';
 import { projectedOutFields, projectionHider, projectionPathHider, redactHidden, type FieldHider } from '../projection';
 import { rememberedOrder, tabKnownFields } from '../fieldsList';
 import { projectionPatch, toggleProjectionField } from '../projectionWriter';
+import { useTimeZone } from '../../../state/timeZone';
 
 interface TableViewProps {
   documents: unknown[];
@@ -99,6 +102,8 @@ const EMPTY_EXPANDED_ROWS: Record<string, boolean> = {};
  */
 interface CellMenuExtra {
   field: string | null;
+  /** `DraggedField.segments`: set when the column's own name holds a dot. */
+  segments?: string[];
   value: unknown;
   hasValue: boolean;
 }
@@ -172,7 +177,7 @@ interface TableCellProps {
   onCopyCell: (text: string, cellKey: string, fieldPath?: string) => void;
   onContextMenu: (
     e: React.MouseEvent,
-    payload: { field: string | null; value: unknown; hasValue: boolean },
+    payload: { field: string | null; segments?: string[]; value: unknown; hasValue: boolean },
   ) => void;
   onRefHover?: (rule: ReferenceRule, value: unknown, rect: DOMRect) => void;
   onRefHoverLeave?: () => void;
@@ -209,7 +214,7 @@ function TableCell({
 }: TableCellProps) {
   const { actions, meta } = useCollectionWorkspace();
   const dv = toDisplayValue(value);
-  const display = dv.display;
+  const display = shownText(dv, useTimeZone());
   const draggable = value !== undefined;
   const [hovered, setHovered] = React.useState(false);
   const [expandOpen, setExpandOpen] = React.useState(false);
@@ -249,6 +254,8 @@ function TableCell({
   // `fieldPath` is a display label (or dotted path), never a real document
   // field, so it must never reach `$set`.
   const editable = isFieldColumn && isInlineEditableKind(kind, fieldPath);
+  // A field column is one top-level name, so a dot in it is its own; a computed column's dots are nesting.
+  const segments = isFieldColumn ? literalSegments([fieldPath]) : undefined;
   const isNumericKind = kind === 'int32' || kind === 'long' || kind === 'double' || kind === 'decimal';
 
   // Index-virtualization rebinds this same TableCell instance to a different
@@ -371,7 +378,7 @@ function TableCell({
   }, [editing]);
 
   const handleDragStart = (e: React.DragEvent<HTMLDivElement>) => {
-    const payload: DraggedField = { field: fieldPath, value };
+    const payload: DraggedField = { field: fieldPath, value, segments };
     e.dataTransfer.setData(DRAGGED_FIELD_MIME, JSON.stringify(payload));
     e.dataTransfer.setData(
       'text/plain',
@@ -399,7 +406,7 @@ function TableCell({
         if (editing) return;
         e.preventDefault();
         e.stopPropagation();
-        onContextMenu(e, { field: fieldPath, value, hasValue: draggable });
+        onContextMenu(e, { field: fieldPath, segments, value, hasValue: draggable });
       }}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
@@ -412,7 +419,9 @@ function TableCell({
         position: 'relative',
         borderBottom: '1px solid var(--atelier-border)',
         borderRight: '1px solid var(--atelier-border)',
-        padding: '6px 8px',
+        // The hover buttons sit over the right end of the cell, where the chip
+        // of a value that fills its column would be.
+        padding: rule && !editing ? '6px 40px 6px 8px' : '6px 8px',
         overflow: 'hidden',
         whiteSpace: 'nowrap',
         textOverflow: 'ellipsis',
@@ -572,7 +581,7 @@ function TableCell({
               flexShrink: 1,
             }}
           >
-            {String(display)}
+            {display}
           </span>
           <ReferenceChip
             rule={rule}
@@ -583,7 +592,7 @@ function TableCell({
           />
         </span>
       ) : (
-        String(display)
+        display
       )}
 
       {/* W18 §8 — inline single-field edit: hover-revealed pencil turns the
@@ -659,7 +668,8 @@ function TableCell({
           stopPropagation, and pointer-events are off until hovered). */}
       {draggable && !editing && (
         <FullValuePopover
-          display={String(display)}
+          display={display}
+          copyText={dv.display}
           isString={dv.type === 'string'}
           fieldPath={fieldPath}
           typeLabel={dv.type}
@@ -796,6 +806,7 @@ function TableRowImpl({
   detailLeft,
   detailWidth,
 }: RowComponentProps<TableRowProps>) {
+  const timeZone = useTimeZone();
   const { meta, actions: { openEdit } } = useCollectionWorkspace();
   const isView = !!meta.isView;
   const doc = documents[index];
@@ -903,7 +914,7 @@ function TableRowImpl({
         >
           <SelectToggle
             selected={isSelected}
-            docLabel={getDocId(doc)}
+            docLabel={getDocId(doc, timeZone)}
             onToggle={() => onToggleSelect(index)}
             tabIndex={buttonTabIndex}
           />
@@ -1022,7 +1033,7 @@ function TableRowImpl({
               pointerEvents: actionsVisible ? 'auto' : 'none',
             }}
           >
-            <Tooltip label={isView ? 'View document' : 'Edit document'} withArrow openDelay={400}>
+            <RowTooltip label={isView ? 'View document' : 'Edit document'}>
               <ActionIcon
                 variant="default"
                 size="sm"
@@ -1032,12 +1043,12 @@ function TableRowImpl({
                   onEditDoc(doc);
                 }}
                 tabIndex={buttonTabIndex}
-                aria-label={`${isView ? 'View' : 'Edit'} document ${getDocId(doc)}`}
+                aria-label={`${isView ? 'View' : 'Edit'} document ${getDocId(doc, timeZone)}`}
               >
                 {I.edit}
               </ActionIcon>
-            </Tooltip>
-            <Tooltip label="More actions" withArrow openDelay={400}>
+            </RowTooltip>
+            <RowTooltip label="More actions">
               <ActionIcon
                 variant="default"
                 size="sm"
@@ -1054,11 +1065,11 @@ function TableRowImpl({
                   });
                 }}
                 tabIndex={buttonTabIndex}
-                aria-label={`More actions for document ${getDocId(doc)}`}
+                aria-label={`More actions for document ${getDocId(doc, timeZone)}`}
               >
                 {I.more}
               </ActionIcon>
-            </Tooltip>
+            </RowTooltip>
           </div>
         </div>
       </div>
@@ -1184,14 +1195,15 @@ export function TableView({
     x: number;
     y: number;
     fieldPath: string;
+    segments?: string[];
     value: unknown;
     // #68/#69 — `DocFieldTree` injects `returnFocusTo` on both the mouse and
     // keyboard open paths.
     returnFocusTo?: HTMLElement | null;
   } | null>(null);
   const handleOpenFieldMenu = React.useCallback(
-    ({ anchor, fieldPath, value, returnFocusTo }: FieldMenuOpenPayload) => {
-      setFieldContextMenu({ ...anchor, fieldPath, value, returnFocusTo });
+    ({ anchor, fieldPath, segments, value, returnFocusTo }: FieldMenuOpenPayload) => {
+      setFieldContextMenu({ ...anchor, fieldPath, segments, value, returnFocusTo });
     },
     [],
   );
@@ -1258,14 +1270,15 @@ export function TableView({
   }, [documents, columns]);
   const sortMap = React.useMemo(() => parseSortString(sort ?? ''), [sort]);
   // Excludes computed columns — a computed column named after a sort key
-  // must not count as "drawn" and silence the note.
+  // must not count as "drawn" and silence the note. A column whose own name
+  // holds a dot is out too: a sort key of that text means the nested path.
   const shownFields = React.useMemo(
-    () => new Set(columns.filter((c) => c.kind === 'field').map((c) => c.field)),
+    () => new Set(columns.filter((c) => c.kind === 'field' && !literalSegments([c.field])).map((c) => c.field)),
     [columns],
   );
   // The derived list before `hidden` is applied, so an excluded-by-projection
   // key reads "absent" rather than a chooser-unreachable "hidden".
-  const schemaFields = React.useMemo(() => new Set(derivedFields), [derivedFields]);
+  const schemaFields = React.useMemo(() => new Set(derivedFields.filter((f) => !literalSegments([f]))), [derivedFields]);
   const sortNote = SORT_NOTE[classifySort(sort ?? '', shownFields, schemaFields)];
   const multiFieldSort = Object.keys(sortMap).length > 1;
 
@@ -1840,8 +1853,10 @@ export function TableView({
         </div>
         {columns.map((col) => {
           const w = ownGet(widths, col.field) ?? DEFAULT_COLUMN_WIDTH;
-          const sortable = !!onSortField && col.kind === 'field';
-          const dir = col.kind === 'field' ? ownGet(sortMap, col.field) : undefined;
+          const dotted = col.kind === 'field' && literalSegments([col.field]) !== undefined;
+          const sortRefusal = col.kind === 'field' ? pathRefusal('sort', col.field, literalSegments([col.field])) : undefined;
+          const sortable = !!onSortField && col.kind === 'field' && !sortRefusal;
+          const dir = col.kind === 'field' && !dotted ? ownGet(sortMap, col.field) : undefined;
           const indicator = dir === 1 ? '↑' : dir === -1 ? '↓' : null;
           const label = col.kind === 'field' ? col.field : col.label ?? col.path;
           const headerTitle = sortable
@@ -1855,7 +1870,9 @@ export function TableView({
                 : '')
             : col.kind === 'computed'
               ? label
-              : undefined;
+              : onSortField
+                ? sortRefusal
+                : undefined;
           const noteText = col.kind === 'field' ? noteFor(notes, meta.dbName, meta.collection, col.field)?.text : undefined;
           const headerTitleWithNote = noteText
             ? headerTitle
@@ -2101,6 +2118,7 @@ export function TableView({
                 ? [
                     ...fieldMenuItems({
                       fieldPath: contextMenu.field,
+                      segments: contextMenu.segments,
                       value: contextMenu.value,
                       hasValue: contextMenu.hasValue ?? false,
                       isReadOnly: meta.isReadOnly,
@@ -2140,6 +2158,7 @@ export function TableView({
               returnFocusTo: headerMenu.returnFocusTo,
               items: headerMenuItems({
                 fieldPath: headerMenu.field,
+                segments: literalSegments([headerMenu.field]),
                 sampleValue: sample,
                 hasSample: sample !== undefined,
                 isReadOnly: meta.isReadOnly,
@@ -2165,6 +2184,7 @@ export function TableView({
             returnFocusTo: fieldContextMenu.returnFocusTo,
             items: fieldMenuItems({
               fieldPath: fieldContextMenu.fieldPath,
+              segments: fieldContextMenu.segments,
               value: fieldContextMenu.value,
               hasValue: fieldContextMenu.value !== undefined,
               isReadOnly: meta.isReadOnly,

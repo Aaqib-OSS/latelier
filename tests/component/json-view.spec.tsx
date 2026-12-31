@@ -1,10 +1,11 @@
 import { describe, it, expect, vi, afterEach, beforeEach } from 'vitest';
 import userEvent from '@testing-library/user-event';
 import { cleanup } from '@testing-library/react';
-import { fireEvent, render, screen, within, emptyWorkspaceActions, emptyWorkspaceMeta } from '../helpers/render';
+import { act, fireEvent, render, screen, within, emptyWorkspaceActions, emptyWorkspaceMeta } from '../helpers/render';
 import { JsonView } from '../../src/pages/Workspace/views/JsonView';
 import { CollectionWorkspaceProvider } from '../../src/pages/Workspace/CollectionWorkspaceProvider';
 import type { CollectionTabState } from '@shared/types';
+import { showDatesIn } from '../helpers/timeZone';
 
 let originalClipboard: Clipboard | undefined;
 beforeEach(() => {
@@ -94,7 +95,8 @@ describe('JsonView — rendering', () => {
     big: { $numberLong: '9007199254740993' },
   };
 
-  it('writes a document in shell form by default: constructors, unquoted keys, plain numbers', () => {
+  it('writes a document in shell form by default: constructors, unquoted keys, plain numbers', async () => {
+    await showDatesIn('UTC');
     const { container } = renderJson([BSON_DOC]);
     const text = container.textContent ?? '';
     expect(text).toContain('ObjectId("507f1f77bcf86cd799439011")');
@@ -132,7 +134,8 @@ describe('JsonView — rendering', () => {
   it('shows the Copy JSON tooltip when keyboard focus lands on the icon button', async () => {
     renderJson([{ _id: 1, sku: 'a' }]);
 
-    fireEvent.focus(screen.getByRole('button', { name: /^Copy JSON for document/ }));
+    // Really focused: the tooltip asks the button whether its focus is the keyboard's.
+    act(() => screen.getByRole('button', { name: /^Copy JSON for document/ }).focus());
 
     const tip = await screen.findByRole('tooltip');
     expect(tip.textContent).toBe('Copy JSON');

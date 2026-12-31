@@ -3,17 +3,22 @@ import { copyToClipboard } from '../../../utils/clipboard';
 import { withFieldPath, type CopySource } from '../../../utils/copyOrigin';
 import { formatDocsForCopy, type CopyFormat } from '../../../utils/copyFormat';
 import { isRecord, valueToClipboardText } from '../../../utils/displayValue';
+import { nodeFromDragged } from '../builder';
+import { pathRefusal } from '../literalField';
+import type { FilterNode } from '../filterTree';
 import { getDocIdCopyText } from './docId';
 
 export interface FieldMenuInput {
   fieldPath: string;
+  /** `DraggedField.segments`: set when a name holds a dot. */
+  segments?: string[];
   value: unknown;
   /** Gates Copy value and Add to filter; Copy field path always renders. */
   hasValue: boolean;
   isReadOnly?: boolean;
   /** Add to filter disables up front when the filter bar's text doesn't parse. */
   filterBarValid: boolean;
-  onAddToFilter: (fieldPath: string, value: unknown) => Promise<void>;
+  onAddToFilter: (node: FilterNode) => Promise<void>;
   /** Where Copy value copies from, so a later paste on another Connection can warn. */
   origin?: CopySource;
 }
@@ -21,6 +26,7 @@ export interface FieldMenuInput {
 /** Copy value / Copy field path / Add to filter — shared by the cell, field and header menus' field half. */
 export function fieldMenuItems({
   fieldPath,
+  segments,
   value,
   hasValue,
   isReadOnly,
@@ -47,7 +53,7 @@ export function fieldMenuItems({
       label: 'Add to filter',
       disabled: !filterBarValid,
       disabledTitle: "The filter bar's text isn't valid JSON",
-      onClick: () => void onAddToFilter(fieldPath, value),
+      onClick: () => void onAddToFilter(nodeFromDragged({ field: fieldPath, value, segments })),
     });
   }
   return items;
@@ -118,12 +124,14 @@ export function docMenuItems({
 
 export interface HeaderMenuInput {
   fieldPath: string;
+  /** `DraggedField.segments`: set when the name holds a dot. */
+  segments?: string[];
   /** The first value the column holds on this page; `Add to filter` needs one. */
   sampleValue: unknown;
   hasSample: boolean;
   isReadOnly?: boolean;
   filterBarValid: boolean;
-  onAddToFilter: (fieldPath: string, value: unknown) => Promise<void>;
+  onAddToFilter: (node: FilterNode) => Promise<void>;
   /** Omitted where the table cannot sort (a snapshot, a computed column). */
   onSort?: (dir: 1 | -1) => void;
   onHide: () => void;
@@ -132,6 +140,7 @@ export interface HeaderMenuInput {
 /** The column header's menu: Copy field path, Sort ascending/descending, Hide column, Add to filter. */
 export function headerMenuItems({
   fieldPath,
+  segments,
   sampleValue,
   hasSample,
   isReadOnly,
@@ -148,19 +157,28 @@ export function headerMenuItems({
     },
   ];
   if (onSort) {
+    const refused = pathRefusal('sort', fieldPath, segments);
+    const off = { disabled: refused !== undefined, disabledTitle: refused };
     items.push(
-      { kind: 'item', label: 'Sort ascending', onClick: () => onSort(1) },
-      { kind: 'item', label: 'Sort descending', onClick: () => onSort(-1) },
+      { kind: 'item', label: 'Sort ascending', ...off, onClick: () => onSort(1) },
+      { kind: 'item', label: 'Sort descending', ...off, onClick: () => onSort(-1) },
     );
   }
-  items.push({ kind: 'item', label: 'Hide column', onClick: onHide });
+  const hideRefused = pathRefusal('hide', fieldPath, segments);
+  items.push({
+    kind: 'item',
+    label: 'Hide column',
+    disabled: hideRefused !== undefined,
+    disabledTitle: hideRefused,
+    onClick: onHide,
+  });
   if (!isReadOnly && hasSample) {
     items.push({
       kind: 'item',
       label: 'Add to filter',
       disabled: !filterBarValid,
       disabledTitle: "The filter bar's text isn't valid JSON",
-      onClick: () => void onAddToFilter(fieldPath, sampleValue),
+      onClick: () => void onAddToFilter(nodeFromDragged({ field: fieldPath, value: sampleValue, segments })),
     });
   }
   return items;

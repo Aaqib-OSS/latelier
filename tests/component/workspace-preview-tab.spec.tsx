@@ -121,6 +121,32 @@ describe('preview tab', () => {
     expect(hook.result.current.previewId).toBe(hook.result.current.tabs[0]!.id);
   });
 
+  it('closing the old tab by hand while a single click replaces it closes it once (#1128)', async () => {
+    const { hook, close } = await mount();
+    const old = await act(() => hook.result.current.openCollection({ ...ns('orders'), preview: true }));
+    const closed: Array<Promise<void>> = [];
+    let pressed = false;
+    const answer = close.getMockImplementation()!;
+    close.mockImplementation(async (id) => {
+      await Promise.resolve();
+      // The user's ⌘W lands while main is answering the replacement's own close.
+      if (!pressed) {
+        pressed = true;
+        closed.push(hook.result.current.close(old.id));
+      }
+      return answer(id);
+    });
+
+    await act(async () => {
+      await hook.result.current.openCollection({ ...ns('users'), preview: true });
+      await Promise.all(closed);
+    });
+
+    expect(closed).toHaveLength(1);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(labels(hook.result.current.tabs)).toEqual(['users']);
+  });
+
   it('a filter edit keeps the preview, so the next single click opens beside it', async () => {
     const { hook, close } = await mount();
     const first = await act(() => hook.result.current.openCollection({ ...ns('orders'), preview: true }));
@@ -351,6 +377,40 @@ describe('saves for a tab that is gone', () => {
 
     expect(savedIds(update)).not.toContain(kept.id);
     expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  /** The tab's pending save falls due while main is still answering its close, as `answer` does. */
+  async function saveDueDuringClose(answer: 'closes' | 'fails') {
+    const s = await mount();
+    const tab = await act(() => s.hook.result.current.openCollection({ ...ns('orders') }));
+    act(() => s.hook.result.current.patchCollectionState(tab.id, runResult));
+    const closeInStore = s.close.getMockImplementation()!;
+    s.close.mockImplementationOnce(async (id) => {
+      await Promise.resolve();
+      const closed = answer === 'closes' ? await closeInStore(id) : null;
+      await flushAll();
+      if (!closed) throw new Error('db busy');
+      return closed;
+    });
+    return { ...s, tab };
+  }
+
+  it('sends no save that falls due while main is closing the tab (#1131)', async () => {
+    const errorSpy = vi.spyOn(notify, 'error');
+    const { hook, update, tab } = await saveDueDuringClose('closes');
+    await act(() => hook.result.current.close(tab.id));
+    await act(() => flushAll());
+
+    expect(savedIds(update)).toEqual([]);
+    expect(errorSpy).not.toHaveBeenCalled();
+  });
+
+  it('saves the edits after all when the close fails (#1131)', async () => {
+    const { hook, update, tab } = await saveDueDuringClose('fails');
+    await act(() => expect(hook.result.current.close(tab.id)).rejects.toThrow('db busy'));
+
+    expect(savedIds(update)).toEqual([]);
+    await waitFor(() => expect(savedIds(update)).toEqual([tab.id]));
   });
 
   it('still says so when a save for an open tab fails', async () => {

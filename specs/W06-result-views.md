@@ -21,7 +21,7 @@ Held on the active collection tab as `state.lastRun`, in renderer memory only: m
 
 ```ts
 interface LastRun {
-  documents: unknown[];      // EJSON canonical
+  documents: unknown[];      // EJSON canonical; a date outside JavaScript's range keeps its stored number ($numberLong)
   totalCount?: number;
   durationMs: number;
   ranAt: string;             // ISO
@@ -34,7 +34,7 @@ Documents are always EJSON objects. A helper `toDisplayValue(v): { type, display
 | EJSON shape                      | `type`       | `display` |
 | -------------------------------- | ------------ | --------- |
 | `{ $oid: "…" }`                  | `objectid`   | `ObjectId("ffff…")` |
-| `{ $date: "…" }`                 | `date`       | ISO string |
+| `{ $date: "…" }`                 | `date`       | ISO string; shown in the chosen time zone ([X01 §9](./X01-theme-window-state.md)) |
 | `{ $numberLong: "…" }`           | `long`       | the number |
 | `{ $numberDecimal: "…" }`        | `decimal`    | the number |
 | `{ $regex: …, $options: … }`     | `regex`      | `/r/opts`  |
@@ -92,7 +92,7 @@ Row layout (matches existing mock):
 
 - Derive columns:
   - Take the union of top-level keys across the first 50 docs.
-  - Ensure `_id` is first, then the current preview fields in order, then the remaining keys in the order they first appear across the sampled documents. Date columns default to a width that fits a full ISO timestamp.
+  - Ensure `_id` is first, then the current preview fields in order, then the remaining keys in the order they first appear across the sampled documents. Date columns default to a width that fits a full date and time with its zone.
 - Column widths: default auto with `max-width: 200px` + ellipsis overflow. User can drag column separators to resize (persisted in tab state as `state.columns.{field}.width`).
 - Nested objects/arrays show as `{N}` / `[N]` badges that expand into a small popover showing the nested JSON.
 - Any cell with a value has a hover/focus-revealed `⤢` that opens the full, untruncated value in a popover (`FullValuePopover`, shared with Tree leaves).
@@ -124,10 +124,12 @@ Each view is one tab stop (`role="tree"` for Tree and JSON, the grid for Table) 
 
 ### Performance
 - Table, Tree and JSON rows are always virtualized with `react-window` (no row-count threshold).
+- Mounting a row schedules no state update. A steady scroll mounts rows on every frame, and state set while they mount (a tooltip or popover storing its trigger, for one) links the frames into one chain of nested updates that React aborts at 50, taking the app down. So a row, here and in the navigator, renders only its buttons: its tooltips (`RowTooltip`) and the full-value popover mount beside the button on first use, and the button itself is never remounted.
 
 ## 6. Acceptance criteria
 
 - All three views render the same underlying `documents` array without re-running the query.
+- Scrolling steadily through a 500-document page reaches the last document in every view with no error.
 - Changing preview fields updates Tree and Table header order without a new run.
 - Selection state persists while switching view modes.
 - Expanding a row in Tree persists across tab switches (top-level only).
@@ -188,7 +190,7 @@ Supersedes §5's "the rows stay, dimmed, the count says not current".
 
 Supersedes §2's `shortId`.
 
-- A row's visible id is built from the `_id`'s **display value**, the text a table cell shows, never from its EJSON wrapper: an ObjectId as `…` and its last eight hex digits; a number, string or date as its display text, cut to twelve characters with an ellipsis; `(no _id)` when absent. An Int32 `_id: 1` used to read `{"$numberInt` on every row.
+- A row's visible id is built from the `_id`'s **display value**, the text a table cell shows, never from its EJSON wrapper: an ObjectId as `…` and its last eight hex digits; a number, string or date as the cell shows it (a date in the chosen time zone), cut to twelve characters with an ellipsis; `(no _id)` when absent. An Int32 `_id: 1` used to read `{"$numberInt` on every row.
 - It is plain monospace in the neutral text colour. In the accent colour it read as a link.
 - The full id is the id's tooltip, with a copy control on hover.
 - The accessible names of the row's actions use the same readable id: `Edit document 1`, not `Edit document {"$numberInt`.
@@ -201,9 +203,9 @@ In Table, a field the document does not have is an empty cell with a faint centr
 
 - **One default for every "copy document" path** — the selection bar, a JSON card, `Copy document` in a menu, ⌘⇧C: **Readable EJSON** (`ejsonStringifyReadable`). It unwraps only what re-parses to the identical BSON, so what is pasted back means what was copied. The three paths used to give Canonical EJSON, a relaxed form and plain text for the same document.
 - **Copy as ▾** offers `EJSON (readable)`, `Canonical EJSON` and `mongosh`. The last choice becomes the default (a stored preference) and the menu always names the formats, so the clipboard never holds a form the UI did not name. bson's own relaxed mode is not offered: it rounds a 64-bit integer.
-- `Copy value` on a cell keeps copying the display text (an ISO date, the hex of an ObjectId).
+- `Copy value` on a cell keeps copying the display text (a UTC ISO date, whatever zone the cell shows; the hex of an ObjectId).
 - **`⌘C`** copies the active cell's value in Table and the active document in Tree and JSON. **`⌘⇧C`** copies the active document in all three. A text selection, or focus in a text field, keeps the native copy.
-- Cell and document menus gain `Copy document` and `Copy _id`. A column header has a menu: `Copy field path`, `Sort ascending`, `Sort descending`, `Hide column`, `Add to filter`.
+- Cell and document menus gain `Copy document` and `Copy _id`. A column header has a menu: `Copy field path`, `Sort ascending`, `Sort descending`, `Hide column`, `Add to filter`. The two sorts and `Hide column` are disabled, with the reason, on a column whose own name holds a dot ([W13](./W13-filter-tree-editor.md) §6b).
 - Menu copies share **one** toast (`Copied`, 1.5 seconds, replaced rather than stacked). The in-cell flash stays for the double-click copy.
 
 ### 8.7 Menus
@@ -232,7 +234,7 @@ In Table, a field the document does not have is an empty cell with a faint centr
 
 ### 8.11 JSON view
 
-- Cards render documents in **shell form** by default: `ObjectId("…")`, `ISODate("…")`, `NumberLong("…")`, plain numbers. A `Canonical EJSON` item in the view's `⋯` switches the display, per tab. This is display only; copying goes through §8.6 and names its format.
+- Cards render documents in **shell form** by default: `ObjectId("…")`, `ISODate("…")`, `NumberLong("…")`, plain numbers. A date carries the offset of the chosen time zone ([X01 §9](./X01-theme-window-state.md)). A `Canonical EJSON` item in the view's `⋯` switches the display, per tab. This is display only; copying goes through §8.6 and names its format.
 - A card's actions show on hover, on focus within the card, and on the active card, not on every card at once.
 
 ### 8.12 Tree and Table rows
@@ -253,7 +255,7 @@ The empty-collection state offers `Insert document` and `Import…`. It offered 
 Supersedes the wording of §5's query-error and failed states; their actions stand.
 
 - The message is shown without the internal code prefix (`VALIDATION:`, `MONGO_ERROR:`, `NETWORK:`). The code and the raw message are under a `Details` disclosure.
-- One hint line follows, chosen by what failed: an unknown operator suggests the nearest real one (`Did you mean $gt?`, within an edit distance of two over the operator catalog); a refused connection reads `The server is not reachable.`; a socket timeout reads `Raise Socket timeout in the connection's Advanced tab.`
+- One hint line follows, chosen by what failed: an unknown operator suggests the nearest real one (`Did you mean $gt?`, within an edit distance of two over the operator catalog); a refused connection reads `The server is not reachable.`; a socket timeout reads `The server stopped answering. Check the network, then run again.`
 
 ### 8.16 Acceptance criteria
 

@@ -3,18 +3,23 @@ import { ActionIcon, Button, Group, Text, Tooltip } from '@mantine/core';
 import { themeVars } from '../../theme/themeVars';
 import { I } from '../../icons';
 import { api, getErrorMessage, isIpcError } from '../../api/atelier';
-import { isRecord, toDisplayValue } from '../../utils/displayValue';
+import { ejsonStringify } from '../../utils/ejson';
+import { isRecord, shownText, toDisplayValue } from '../../utils/displayValue';
 import type { ReferenceResolveResult, ReferenceRule } from '@shared/types';
 import { isSameReferenceTarget, makeFrameId, renderDisplayTemplate } from './display';
 import { useReferenceRules } from './useReferenceRules';
 import { ReferenceChip } from './ReferenceChip';
+import type { TimeZone } from '../../utils/dateTime';
+import { useTimeZone } from '../../state/timeZone';
 
 export interface ReferenceFrame {
   id: string;
   rule: ReferenceRule;
-  /** Value from the source field — still in EJSON-encoded object shape. */
+  /** Value from the source field: EJSON-encoded as the results carry it, or BSON objects in a restored frame. */
   value: unknown;
   label: string;
+  /** A document picked from a list, shown from the list's own copy. */
+  picked?: boolean;
   /**
    * The Connection the frame was opened on. A shared (Family-owned) rule names
    * no server, so a drawer pinned across a tab switch must keep reading through
@@ -66,6 +71,7 @@ export function ReferenceDrawer({
   onTogglePin,
   width,
 }: ReferenceDrawerProps) {
+  const timeZone = useTimeZone();
   const T = themeVars;
   const [loaded, setLoaded] = React.useState<Record<string, LoadedFrame>>({});
   const topFrame = stack[stack.length - 1];
@@ -98,7 +104,7 @@ export function ReferenceDrawer({
           ruleId: topFrame.rule.id,
           // A shared rule names no server, so it is read through the Connection the frame belongs to.
           connectionId: frameConnectionId(topFrame, connectionId),
-          valueEjson: JSON.stringify(topFrame.value),
+          valueEjson: ejsonStringify(topFrame.value),
         });
         if (cancelled) return;
         setLoaded((prev) => ({
@@ -138,7 +144,7 @@ export function ReferenceDrawer({
   const docRecord = isRecord(singleDoc) ? singleDoc : null;
   const title =
     docRecord && topFrame.rule.displayTemplate
-      ? renderDisplayTemplate(topFrame.rule.displayTemplate, docRecord)
+      ? renderDisplayTemplate(topFrame.rule.displayTemplate, docRecord, timeZone)
       : isList
         ? `${docs.length} matches in ${topFrame.rule.targetCollection}`
         : topFrame.rule.targetCollection;
@@ -162,16 +168,13 @@ export function ReferenceDrawer({
     const id = makeFrameId(topFrame.rule);
     const result = { ruleId: topFrame.rule.id, found: true, documents: [doc], durationMs: 0 };
     setLoaded((prev) => ({ ...prev, [id]: { result, loading: false, error: null, picked: true } }));
-    const label =
-      (topFrame.rule.displayTemplate
-        ? renderDisplayTemplate(topFrame.rule.displayTemplate, doc)
-        : '') ||
-      topFrame.rule.targetCollection;
     onPush({
       id,
       rule: topFrame.rule,
       value: doc[topFrame.rule.targetField] ?? doc._id,
-      label,
+      // Kept with the tab, so its dates are UTC; the trail writes them in the shown zone.
+      label: pickedLabel(topFrame.rule, doc, 'UTC'),
+      picked: true,
       connectionId: frameConnectionId(topFrame, connectionId),
     });
   };
@@ -215,7 +218,7 @@ export function ReferenceDrawer({
           </ActionIcon>
         </Tooltip>
         <div style={{ flex: 1, overflow: 'hidden' }}>
-          <BreadcrumbTrail stack={stack} />
+          <BreadcrumbTrail stack={stack} loaded={loaded} />
         </div>
         <Tooltip label={pinned ? 'Unpin (close on tab switch)' : 'Pin open'} withArrow>
           <Button
@@ -286,7 +289,18 @@ export function ReferenceDrawer({
   );
 }
 
-function BreadcrumbTrail({ stack }: { stack: ReferenceFrame[] }) {
+/** What the trail calls a document picked from a list. */
+function pickedLabel(rule: ReferenceRule, doc: Record<string, unknown>, timeZone: TimeZone): string {
+  return (rule.displayTemplate ? renderDisplayTemplate(rule.displayTemplate, doc, timeZone) : '') || rule.targetCollection;
+}
+
+function BreadcrumbTrail({ stack, loaded }: { stack: ReferenceFrame[]; loaded: Record<string, LoadedFrame> }) {
+  const timeZone = useTimeZone();
+  const labelOf = (f: ReferenceFrame): string => {
+    const entry = loaded[f.id];
+    const doc = entry?.picked ? entry.result?.documents[0] : undefined;
+    return isRecord(doc) ? pickedLabel(f.rule, doc, timeZone) : f.label;
+  };
   return (
     <Group gap={themeVars.gapXs} wrap="nowrap" style={{ overflow: 'hidden' }}>
       {stack.map((f, i) => {
@@ -299,7 +313,7 @@ function BreadcrumbTrail({ stack }: { stack: ReferenceFrame[] }) {
               </Text>
             )}
             <Text size="xs" c={last ? undefined : 'dimmed'} fw={last ? 600 : 400} truncate>
-              {f.label}
+              {labelOf(f)}
             </Text>
           </React.Fragment>
         );
@@ -320,6 +334,7 @@ interface DocListProps {
  * field), and clicking pushes a child frame for that single doc.
  */
 function DocList({ docs, displayTemplate, onPick }: DocListProps) {
+  const timeZone = useTimeZone();
   const T = themeVars;
   return (
     <div>
@@ -341,8 +356,8 @@ function DocList({ docs, displayTemplate, onPick }: DocListProps) {
           );
         }
         const label =
-          (displayTemplate ? renderDisplayTemplate(displayTemplate, doc) : '') ||
-          fallbackLabel(doc);
+          (displayTemplate ? renderDisplayTemplate(displayTemplate, doc, timeZone) : '') ||
+          fallbackLabel(doc, timeZone);
         return (
           <Button
             key={idx}
@@ -381,11 +396,10 @@ function DocList({ docs, displayTemplate, onPick }: DocListProps) {
   );
 }
 
-function fallbackLabel(doc: Record<string, unknown>): string {
+function fallbackLabel(doc: Record<string, unknown>, timeZone: TimeZone): string {
   const id = doc._id;
   if (id !== undefined && id !== null) {
-    const dv = toDisplayValue(id);
-    return dv.display;
+    return shownText(toDisplayValue(id), timeZone);
   }
   // Pick the first non-object scalar so the list isn't a sea of "{n}"s.
   for (const [, v] of Object.entries(doc)) {
@@ -403,6 +417,7 @@ interface DocFieldsProps {
 }
 
 function DocFields({ doc, rulesByField, onFollow }: DocFieldsProps) {
+  const timeZone = useTimeZone();
   const T = themeVars;
   const entries = Object.entries(doc);
   if (entries.length === 0) {
@@ -454,7 +469,7 @@ function DocFields({ doc, rulesByField, onFollow }: DocFieldsProps) {
                 whiteSpace: 'nowrap',
               }}
             >
-              {dv.type === 'string' ? `"${dv.display}"` : dv.display}
+              {dv.type === 'string' ? `"${dv.display}"` : shownText(dv, timeZone)}
             </span>
             {rule && (
               <ReferenceChip

@@ -7,7 +7,7 @@ import {
   DEFAULT_COPY_FORMAT,
   MONGOSH_HINT,
   formatDocsForCopy,
-  toMongoshLiteral,
+  toMongoshLiteral, toShownMongosh,
 } from '../../src/utils/copyFormat';
 import { ejsonStringify } from '../../src/utils/ejson';
 
@@ -277,5 +277,41 @@ describe('toMongoshLiteral', () => {
 
   it('formatDocsForCopy picks the mongosh literal for the mongosh format', () => {
     expect(formatDocsForCopy([{ _id: new ObjectId(OID) }], 'mongosh')).toBe(`{\n  _id: ObjectId("${OID}")\n}`);
+  });
+});
+
+describe('toShownMongosh', () => {
+  const at = new Date('2026-11-18T13:01:24.120Z');
+
+  it('writes each ISODate with the offset of the zone, at any depth, and nothing else differently', () => {
+    const doc = { at, list: [{ at }], text: '2026-11-18T13:01:24.120Z' };
+    expect(toShownMongosh(doc, 'America/New_York')).toBe(
+      toMongoshLiteral(doc).replaceAll('ISODate("2026-11-18T13:01:24.120Z")', 'ISODate("2026-11-18T08:01:24.120-05:00")'),
+    );
+    expect(toMongoshLiteral(doc)).toContain('ISODate("2026-11-18T13:01:24.120Z")');
+  });
+
+  it('is the copy text itself in UTC', () => {
+    expect(toShownMongosh({ at }, 'UTC')).toBe('{\n  at: ISODate("2026-11-18T13:01:24.120Z")\n}');
+  });
+});
+
+// As `$date`, mongosh would store a document with a number in it, and bson reads
+// `NumberLong("NaN")` as 0 (#1113).
+describe('a date JavaScript cannot hold', () => {
+  it.each(['9000000000000000', '-8640000000000001', 'NaN'])('is copied as mongosh text that fails when run (%s ms)', (ms) => {
+    const far = { at: { $date: { $numberLong: ms } } };
+    expect(toMongoshLiteral(far, 'inline')).toBe('{ at: ISODate("out of range") }');
+    expect(toShownMongosh(far, 'UTC')).toContain('ISODate("out of range")');
+  });
+  it('keeps its stored number in both EJSON copies', () => {
+    const far = { at: { $date: { $numberLong: '9000000000000000' } } };
+    for (const format of ['readable', 'canonical'] as const) {
+      expect(JSON.parse(formatDocsForCopy([far], format))).toEqual(far);
+    }
+  });
+  it('leaves the last date it can hold, and text that is no date, alone', () => {
+    expect(toMongoshLiteral({ at: { $date: { $numberLong: '8640000000000000' } } }, 'inline')).not.toContain('out of range');
+    expect(toMongoshLiteral({ at: { $date: 'soon' } }, 'inline')).toBe('{ at: { $date: "soon" } }');
   });
 });

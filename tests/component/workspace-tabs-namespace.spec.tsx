@@ -2,7 +2,7 @@ import { describe, it, expect, afterEach, vi } from 'vitest';
 import { renderHook, act, waitFor, screen, fireEvent } from '../helpers/render';
 import { useWorkspaceTabs } from '../../src/state/workspaceTabs';
 import { installAtelierMock, uninstallAtelierMock } from '../helpers/atelierMock';
-import type { CollectionTab } from '@shared/types';
+import type { CollectionTab, WorkspaceTab } from '@shared/types';
 import type { IpcApi } from '@shared/ipc';
 import { rememberScroll, recallScroll } from '../../src/pages/Workspace/views/scrollMemory';
 import { DEFAULT_AGGREGATION_TAB_STATE } from '@shared/defaults';
@@ -414,5 +414,59 @@ describe('useWorkspaceTabs — closing a tab drops its remembered scroll', () =>
 
     expect(recallScroll('t1', 'Table')).toBe(0);
     expect(recallScroll('t2', 'Table')).toBe(80);
+  });
+});
+
+// The tab stays listed until main has answered and the list is read again, so
+// a second ⌘W in between names the same tab (#1106).
+describe('useWorkspaceTabs — closing a tab that is already closing', () => {
+  it('sends one close, and both callers finish with it', async () => {
+    const answers: Array<(v: { newActiveId: null }) => void> = [];
+    const closeSpy = vi.fn(() => new Promise<{ newActiveId: null }>((resolve) => answers.push(resolve)));
+    installAtelierMock({
+      tabs: { list: async () => [collectionTab()], close: closeSpy as unknown as IpcApi['tabs']['close'] },
+    });
+    const { result } = renderHook(() => useWorkspaceTabs());
+    await waitFor(() => expect(result.current.tabs).toHaveLength(1));
+
+    await act(async () => {
+      const both = [result.current.close('t1'), result.current.close('t1')];
+      answers.forEach((answer) => answer({ newActiveId: null }));
+      await Promise.all(both);
+    });
+
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(result.current.closedCount).toBe(1);
+  });
+
+  // A preview tab being replaced is closed on its own path, and main closes the
+  // tabs of a deleted Connection itself (#1128).
+  it('takes a tab main no longer has as closed, and still reads the list again', async () => {
+    const list = vi.fn(async (): Promise<WorkspaceTab[]> => [collectionTab()]);
+    const gone = Object.assign(new Error('workspace tab t1 not found'), { code: 'NOT_FOUND' });
+    installAtelierMock({ tabs: { list, close: vi.fn(async () => Promise.reject(gone)) } });
+    const { result } = renderHook(() => useWorkspaceTabs());
+    await waitFor(() => expect(result.current.tabs).toHaveLength(1));
+    list.mockResolvedValue([]);
+
+    await act(() => result.current.close('t1'));
+
+    expect(result.current.tabs).toEqual([]);
+  });
+
+  it('can be closed again after a close that failed', async () => {
+    const closeSpy = vi.fn(async () => ({ newActiveId: null })).mockRejectedValueOnce(new Error('db busy'));
+    installAtelierMock({
+      tabs: { list: async () => [collectionTab()], close: closeSpy as unknown as IpcApi['tabs']['close'] },
+    });
+    const { result } = renderHook(() => useWorkspaceTabs());
+    await waitFor(() => expect(result.current.tabs).toHaveLength(1));
+
+    await act(async () => {
+      await expect(result.current.close('t1')).rejects.toThrow('db busy');
+      await result.current.close('t1');
+    });
+
+    expect(closeSpy).toHaveBeenCalledTimes(2);
   });
 });

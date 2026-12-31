@@ -1,5 +1,5 @@
 import React from 'react';
-import { ActionIcon, Tooltip } from '@mantine/core';
+import { ActionIcon } from '@mantine/core';
 import {
   List,
   useDynamicRowHeight,
@@ -10,7 +10,7 @@ import { useRovingFocus } from '../../../hooks/useRovingFocus';
 import { ContextMenu } from '../../../components/ContextMenu';
 import { anchorForRow, anchorFromRect, isContextMenuKey, isDeleteKey, isEditKey } from '../../../utils/contextMenuKey';
 import { I } from '../../../icons';
-import { isRecord, toDisplayValue, valueToClipboardText } from '../../../utils/displayValue';
+import { isRecord, shownText, toDisplayValue, valueToClipboardText } from '../../../utils/displayValue';
 import type { ReferenceRule } from '@shared/types';
 import { ownGet } from '../../../utils/ownProperty';
 import { useCollectionWorkspace } from '../context';
@@ -20,6 +20,7 @@ import { DocFieldTree, DOC_FIELD_TREE_GRID_TEMPLATE, type FieldMenuOpenPayload }
 import { getDocId, getFullDocId } from './docId';
 import { deriveColumns, orderFields } from './tableColumns';
 import { hiddenFieldNames, projectionHider, redactHidden, type FieldHider } from '../projection';
+import { RowTooltip } from '../../../components/RowTooltip';
 import { SelectToggle } from './SelectToggle';
 import { DocIdLabel } from './DocIdLabel';
 import { copyDocument, copyShortcutOf } from './copyShortcut';
@@ -35,6 +36,7 @@ import { useResultCopyOrigin } from './useResultCopyOrigin';
 import { useDeepPaths } from './useDeepPaths';
 import { summaryPairs } from '../../../features/rowSummary/rowSummaryDraft';
 import { useRowSummary } from '../../../features/rowSummary/useRowSummary';
+import { useTimeZone } from '../../../state/timeZone';
 
 interface TreeViewProps {
   documents: unknown[];
@@ -81,6 +83,7 @@ const CollapsedRowPreview = React.memo(function CollapsedRowPreview({
   doc,
   previewFields,
 }: CollapsedRowPreviewProps) {
+  const timeZone = useTimeZone();
   const preview = React.useMemo(
     () => getPreviewFields(doc, previewFields),
     [doc, previewFields],
@@ -105,7 +108,10 @@ const CollapsedRowPreview = React.memo(function CollapsedRowPreview({
         const rendered =
           dv.type === 'string'
             ? `"${truncatePreviewValue(dv.display)}"`
-            : truncatePreviewValue(dv.display);
+            : dv.type === 'date'
+              ? // Never cut: the zone is at the end.
+                shownText(dv, timeZone)
+              : truncatePreviewValue(dv.display);
         return (
           <span
             key={field}
@@ -235,9 +241,10 @@ function DocRowImpl({
 }: RowComponentProps<DocRowProps>) {
   const { meta, actions: { openEdit } } = useCollectionWorkspace();
   const isView = !!meta.isView;
+  const timeZone = useTimeZone();
   const doc = documents[index];
   const docId = getFullDocId(doc);
-  const shortId = getDocId(doc);
+  const shortId = getDocId(doc, timeZone);
   const isExpanded = !!ownGet(expandedRows, docId);
   // Stable identity per (doc, hidden set), so the field tree keeps its memo.
   const shownDoc = React.useMemo(() => redactHidden(doc, hide) as Record<string, unknown>, [doc, hide]);
@@ -332,7 +339,7 @@ function DocRowImpl({
       >
         <SelectToggle
           selected={isSelected}
-          docLabel={getDocId(doc)}
+          docLabel={getDocId(doc, timeZone)}
           tabIndex={buttonTabIndex}
           onToggle={() => {
             onToggleSelect(index);
@@ -375,7 +382,7 @@ function DocRowImpl({
           onBlur={() => setActionsFocused(false)}
           style={{ display: 'flex', gap: 'var(--atelier-gap-xs)', flexShrink: 0, opacity: actionsVisible ? 1 : 0 }}
         >
-          <Tooltip label={isView ? 'View document' : 'Edit document'} withArrow openDelay={400}>
+          <RowTooltip label={isView ? 'View document' : 'Edit document'}>
             <ActionIcon
               variant="default"
               size={24}
@@ -389,8 +396,8 @@ function DocRowImpl({
             >
               {I.edit}
             </ActionIcon>
-          </Tooltip>
-          <Tooltip label="More actions" withArrow openDelay={400}>
+          </RowTooltip>
+          <RowTooltip label="More actions">
             <ActionIcon
               variant="default"
               size={24}
@@ -407,7 +414,7 @@ function DocRowImpl({
             >
               {I.more}
             </ActionIcon>
-          </Tooltip>
+          </RowTooltip>
         </div>
       </div>
 
@@ -508,6 +515,7 @@ export function TreeView({
     x: number;
     y: number;
     fieldPath: string;
+    segments?: string[];
     value: unknown;
     // #68/#69 — `DocFieldTree` sets `returnFocusTo` on both the mouse and
     // keyboard open paths.
@@ -548,11 +556,11 @@ export function TreeView({
   const handleCollapseAll = React.useCallback((doc: unknown) => setDocSubtree(doc, false), [setDocSubtree]);
 
   const handleOpenMenu = React.useCallback(
-    ({ anchor, fieldPath, value, returnFocusTo }: FieldMenuOpenPayload) => {
+    ({ anchor, fieldPath, segments, value, returnFocusTo }: FieldMenuOpenPayload) => {
       // Symmetric with handleOpenRowMenu below: only one of the field-level
       // and doc-level menus should ever be open at once.
       closeDocMenu();
-      setContextMenu({ ...anchor, fieldPath, value, returnFocusTo });
+      setContextMenu({ ...anchor, fieldPath, segments, value, returnFocusTo });
     },
     [closeDocMenu],
   );
@@ -860,6 +868,7 @@ export function TreeView({
             returnFocusTo: contextMenu.returnFocusTo,
             items: fieldMenuItems({
               fieldPath: contextMenu.fieldPath,
+              segments: contextMenu.segments,
               value: contextMenu.value,
               hasValue: contextMenu.value !== undefined,
               isReadOnly: meta.isReadOnly,

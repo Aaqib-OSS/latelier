@@ -9,6 +9,7 @@ import { resetCopyFormatStore } from '../../src/pages/Workspace/views/useCopyFor
 import { invalidateSampleSchemaCache } from '../../src/features/fieldSuggestions/sources/sampleSchemaSource';
 import type { IpcApi } from '@shared/ipc';
 import type { ScriptEditorProps } from '../../src/components/ScriptEditor';
+import { formatDateTime } from '../../src/utils/dateTime';
 
 /**
  * `ScriptEditor` mounts a real CodeMirror 6 view, which needs layout APIs
@@ -103,6 +104,7 @@ function setup({
 } = {}) {
   const onClose = vi.fn();
   const onSaved = vi.fn();
+  const onMaybeWritten = vi.fn();
   installAtelierMock({
     doc: { updateOne, ...(insert ? { insert } : {}) },
     ...(findOne ? { query: { findOne } } : {}),
@@ -120,9 +122,10 @@ function setup({
       siblings={siblings}
       onClose={onClose}
       onSaved={onSaved}
+      onMaybeWritten={onMaybeWritten}
     />,
   );
-  return { onClose, onSaved, updateOne };
+  return { onClose, onSaved, onMaybeWritten, updateOne };
 }
 
 function setupInsert({
@@ -295,7 +298,7 @@ describe('DocumentEditor — Fields view', () => {
 
   it('shows the local time beneath a date', () => {
     setup();
-    expect(within(row('at')).getByText(`Local: ${new Date(0).toLocaleString()}`)).toBeTruthy();
+    expect(within(row('at')).getByText(`Shown as: ${formatDateTime(new Date(0), undefined)}`)).toBeTruthy();
   });
 
   it('never offers an input for a field name no update path can address', () => {
@@ -364,6 +367,18 @@ describe('DocumentEditor — Fields view', () => {
 });
 
 describe('DocumentEditor — saving', () => {
+  // The date's real value never reached the app, so it must neither stop the
+  // editor from opening nor be written back (#1098).
+  it('opens a document with a date out of the JavaScript range and saves only the other field', async () => {
+    const { updateOne } = setup({ doc: { ...DOC, at: { $date: { $numberLong: 'NaN' } } } });
+    const at = screen.getByTestId('document-editor-fields-body').querySelector<HTMLElement>('[data-field="at"]')!;
+    expect(within(at).getByRole('button', { name: 'Edit in JSON' })).toBeTruthy();
+    fireEvent.change(field('name'), { target: { value: 'gadget' } });
+    fireEvent.click(save());
+    await waitFor(() => expect(updateOne).toHaveBeenCalledTimes(1));
+    expect(JSON.parse(lastCall(updateOne).updateJson)).toEqual({ $set: { name: 'gadget' } });
+  });
+
   it('saves each scalar with its type preserved, guarded by what it loaded', async () => {
     const { updateOne, onSaved } = setup();
     fireEvent.change(field('name'), { target: { value: 'gadget' } });
@@ -446,12 +461,28 @@ describe('DocumentEditor — saving', () => {
     const updateOne = vi.fn(async () => {
       throw Object.assign(new Error('boom'), { code: 'MONGO_ERROR' });
     });
-    const { onSaved } = setup({ updateOne });
+    const { onSaved, onMaybeWritten } = setup({ updateOne });
     fireEvent.change(field('name'), { target: { value: 'gadget' } });
     fireEvent.click(save());
     expect(await within(editor()).findByText(/boom/)).toBeTruthy();
     expect(field('name').value).toBe('gadget');
     expect(onSaved).not.toHaveBeenCalled();
+    expect(onMaybeWritten).not.toHaveBeenCalled();
+  });
+
+  // The server may have applied the update before the connection dropped.
+  it('on a lost connection, reports that the save may have landed and keeps the draft', async () => {
+    const updateOne = vi.fn(async () => {
+      throw Object.assign(new Error('connection closed'), { code: 'NETWORK' });
+    });
+    const { onSaved, onClose, onMaybeWritten } = setup({ updateOne });
+    fireEvent.change(field('name'), { target: { value: 'gadget' } });
+    fireEvent.click(save());
+    expect(await within(editor()).findByText(/connection closed/)).toBeTruthy();
+    expect(field('name').value).toBe('gadget');
+    expect(onMaybeWritten).toHaveBeenCalledTimes(1);
+    expect(onSaved).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
   });
 });
 
@@ -676,6 +707,34 @@ describe('DocumentEditor — conflicts', () => {
       expect(doc._id).toEqual({ $oid: OID });
       expect(doc.name).toBe('gadget');
       expect(onSaved).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['NETWORK', 1],
+      ['CONFLICT', 0],
+    ])('Insert as new document failing with %s reports a possible write %i time(s) and stays open', async (code, times) => {
+      const insert = vi.fn<IpcApi['doc']['insert']>(async () => {
+        throw Object.assign(new Error('insert failed'), { code });
+      });
+      const { onClose, onMaybeWritten } = setup({ updateOne: conflicted(), findOne: gone(), insert });
+      fireEvent.change(field('name'), { target: { value: 'gadget' } });
+      fireEvent.click(save());
+      fireEvent.click(await within(editor()).findByRole('button', { name: 'Insert as new document' }));
+      expect(await within(editor()).findByText(/insert failed/)).toBeTruthy();
+      expect(onMaybeWritten).toHaveBeenCalledTimes(times);
+      expect(onClose).not.toHaveBeenCalled();
+    });
+
+    // Reading the server's copy is not a write, however it fails.
+    it('a connection lost while reading the server copy reports no possible write', async () => {
+      const findOne = vi.fn<IpcApi['query']['findOne']>(async () => {
+        throw Object.assign(new Error('read lost'), { code: 'NETWORK' });
+      });
+      const { onMaybeWritten } = setup({ updateOne: conflicted(), findOne });
+      fireEvent.change(field('name'), { target: { value: 'gadget' } });
+      fireEvent.click(save());
+      expect(await within(editor()).findByText(/read lost/)).toBeTruthy();
+      expect(onMaybeWritten).not.toHaveBeenCalled();
     });
 
     it('Copy my version puts the draft on the clipboard in the readable form', async () => {
@@ -1372,6 +1431,54 @@ describe('DocumentEditor — insert mode — creating a document', () => {
     expect(onPartialInsert).toHaveBeenCalledTimes(1);
     expect(insertEditor()).toBeTruthy();
   });
+
+  const failWith = (code: string, message: string) => async () => {
+    throw Object.assign(new Error(message), { code });
+  };
+
+  // No count does not mean nothing landed: the batch in flight may have.
+  it('on a lost connection with no count, fires onPartialInsert and keeps the editor open', async () => {
+    const { onClose, onInserted, onPartialInsert } = setupInsert({
+      insertMany: vi.fn<IpcApi['doc']['insertMany']>(failWith('NETWORK', 'connection closed')),
+    });
+    fireEvent.click(insertViewSwitch('JSON'));
+    fireEvent.change(insertJsonBox(), { target: { value: '[{"a":1},{"b":2}]' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Insert 2 documents' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert.textContent).toContain('connection closed');
+    expect(alert.textContent).not.toContain('documents inserted');
+    expect(onPartialInsert).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onInserted).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['NETWORK', 1],
+    ['VALIDATION', 0],
+  ])('a single document failing with %s fires onPartialInsert %i time(s) and keeps the editor open', async (code, times) => {
+    const { onClose, onInserted, onPartialInsert } = setupInsert({
+      insert: vi.fn<IpcApi['doc']['insert']>(failWith(code, 'insert failed')),
+    });
+    fireEvent.click(insertSaveButton());
+
+    expect((await screen.findByRole('alert')).textContent).toContain('insert failed');
+    expect(onPartialInsert).toHaveBeenCalledTimes(times);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(onInserted).not.toHaveBeenCalled();
+  });
+
+  it('on a refused array with no count, does not fire onPartialInsert', async () => {
+    const { onPartialInsert } = setupInsert({
+      insertMany: vi.fn<IpcApi['doc']['insertMany']>(failWith('VALIDATION', 'refused')),
+    });
+    fireEvent.click(insertViewSwitch('JSON'));
+    fireEvent.change(insertJsonBox(), { target: { value: '[{"a":1},{"b":2}]' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Insert 2 documents' }));
+
+    await screen.findByRole('alert');
+    expect(onPartialInsert).not.toHaveBeenCalled();
+  });
 });
 
 // W18 §8 — Quick Edit's "open the editor on that field": the editor scrolls
@@ -1821,6 +1928,27 @@ describe('DocumentEditor — previous and next (W18 §13.5)', () => {
     fireEvent.click(within(editor()).getByRole('button', { name: 'Cancel' }));
     await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
     expect(onSaved).toHaveBeenCalledTimes(1);
+  });
+
+  // Closing must not hand back the first save's undo: the second save, which
+  // may have landed, is the collection's last change.
+  it('a save lost to the connection after a Save and go withdraws the earlier undo', async () => {
+    const updateOne = vi
+      .fn<IpcApi['doc']['updateOne']>()
+      .mockResolvedValueOnce({ matchedCount: 1, modifiedCount: 1, auditId: 'a1' })
+      .mockRejectedValueOnce(Object.assign(new Error('connection closed'), { code: 'NETWORK' }));
+    const { onSaved, onClose } = open(0, { updateOne });
+    fireEvent.change(field('name'), { target: { value: 'edited' } });
+    fireEvent.click(next());
+    fireEvent.click(within(await guard()).getByRole('button', { name: /Save and go/ }));
+    await waitFor(() => expect(field('name').value).toBe('doc2'));
+    fireEvent.change(field('name'), { target: { value: 'edited too' } });
+    fireEvent.click(save());
+    await within(editor()).findByText(/connection closed/);
+    fireEvent.click(within(editor()).getByRole('button', { name: 'Cancel' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Discard' }));
+    await waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+    expect(onSaved).toHaveBeenCalledExactlyOnceWith(undefined);
   });
 
   it('a conflict on Save and go keeps the editor on the current document, with the table', async () => {

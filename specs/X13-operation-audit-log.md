@@ -147,6 +147,8 @@ Recording rules:
 
 Pre-image capture lives in the services, because only they run before the write.
 
+A document is captured, compared and written back as the BSON bytes the server holds, never as Extended JSON text or a plain JS object. Text cannot tell the object `{ "$numberLong": "7" }` from a Long, and a JS object moves integer-like field names to the front, so either would restore a different document or take an untouched one for a changed one. A document the driver cannot write back to the same bytes is recorded with `reversible = 0`.
+
 | `op` | Captured | `undo_json` |
 | --- | --- | --- |
 | `insertMany` | ≤1000 docs **and** ≤1 MB | the inserted documents, `_id` included |
@@ -160,7 +162,7 @@ Pre-image capture lives in the services, because only they run before the write.
 `deleteOne`, `updateOne` and `collectionRename` capture nothing or exactly one document, so no ceiling applies. `import` gets its capture rule with its channel. `insertMany`, `deleteMany` and `updateMany` share the same bound, checked twice:
 
 1. `find(filter).limit(1001)` — 1001 results means the doc ceiling is breached. This never reads 100,000 documents to discover the set is too big.
-2. `ejsonEncodeArrayJson(docs, { maxBytes: 1_048_576 })` — which throws rather than truncating, so a half-captured Pre-image can never be stored.
+2. The documents' BSON adds up to at most 1,048,576 bytes. Over it, nothing is kept, so a half-captured Pre-image can never be stored.
 
 Either ceiling breached: **the Operation still runs**, the entry records `reversible = 0`, and nothing partial is stored.
 
@@ -168,7 +170,7 @@ Either ceiling breached: **the Operation still runs**, the entry records `revers
 
 `updateMany` records the same pair per document: it re-reads the matched set by `_id` after the write and pairs each Pre-image with what it was left as. Unlike `updateOne` this read-back is not atomic with the write; a document missing from it (a concurrent delete) drops the whole capture rather than keeping a partial one, the same "nothing partial" rule the ceiling itself follows.
 
-`insertMany` needs no second read: the Node driver assigns `_id` onto each input document *in place* (unless `forceServerObjectId` is set — neither call sets it), so the same array holds exactly what was inserted, `_id` included, the moment the write returns.
+`insertMany` needs no second read: the Node driver assigns `_id` onto each input document *in place* (unless `forceServerObjectId` is set — neither call sets it), so the same array holds exactly what was inserted, `_id` included, the moment the write returns. One thing differs on the server: it replaces an empty top-level `Timestamp(0, 0)` with its own clock, so `insertMany` and `import` leave such a field out of the comparison in §6.
 
 ## 6. Undo
 
@@ -186,7 +188,7 @@ Otherwise:
 - `insertMany` → re-reads the inserted `_id`s and deletes only the documents still byte-identical to what was inserted, reporting `{ restored, skipped }` — one already gone, or edited since, is a skip, not a failure. Undo must never discard an edit it didn't know about.
 - `deleteOne` → insert the Pre-image back. A reused `_id` is rejected by Mongo's unique index and surfaces as the existing `ConflictError`; no extra guard is needed.
 - `deleteMany` → `insertMany(preImages, { ordered: false })`, reporting `{ restored, skipped }` honestly — *"restored 47 of 50, 3 already exist"*.
-- `updateOne` → replace the Pre-image back, after the `AUDIT_TARGET_CHANGED` check.
+- `updateOne` → put the Pre-image back, after the `AUDIT_TARGET_CHANGED` check. The write is `[{ $replaceWith: { $literal: preImage } }]`: the server refuses a plain replacement document with a `$`-prefixed top-level field, which a stored document can have.
 - `updateMany` → the same compare-and-set as `updateOne`, once per paired Pre-/post-image; a document that changed again since is a skip rather than a whole-batch refusal, same honesty as `deleteMany`'s undo.
 - `collectionRename` → rename back; a collection already at the old name fails through the existing error path.
 
@@ -300,9 +302,9 @@ Undo existed only as a button on an 8-second toast. Once the toast left, the onl
 
 - **`⌘Z`** in the result area (focus on the results, not in a text field or a dialog) triggers the newest still-valid undo of the Focused Tab's collection: the same action the toast's button runs. In a text field ⌘Z stays the field's own undo.
 - **`Undo last change`** is an item in the canvas header's `⋯` menu ([W06 §8.1](./W06-result-views.md)), present while such an undo exists, naming what it reverses (`Undo: document updated`).
-- "Still valid" is §6's rule unchanged: the entry has captured data, has not been undone, and has not expired. When it is refused (the target changed underneath, already undone, expired, not reversible, or the `_id` exists again), the refusal is shown as it is from the toast and the entry is dropped. Any other failure (a dropped Connection, a server error) is shown the same way but keeps the entry, so the undo can be tried again.
-- The newest entry belongs to the collection, not to the tab that wrote. A newer write on that collection that records nothing to undo drops it, so ⌘Z never reaches past the last change: an insert, a partial import, a bulk write over §5's capture ceiling, and a Save as collection on its target. A Script run, a line sent to the shell, or a confirmed `$out`/`$merge`, whose target the renderer can't name, drops every entry on its Connection. A write that changed nothing (an import that landed no document) keeps it.
-- After an undo lands, every open tab on that collection re-runs, whichever tab ran it and whether or not the tab that wrote is still open.
+- "Still valid" is §6's rule unchanged: the entry has captured data, has not been undone, and has not expired. When it is refused (the target changed underneath, already undone, expired, not reversible, or the `_id` exists again), the refusal is shown as it is from the toast and the entry is dropped. Any other failure (a dropped Connection, a server error) is shown the same way but keeps the entry, so the undo can be tried again. An undo that fails with `NETWORK` may have landed, so it also drops the field-suggestion sample ([X02](./X02-field-suggestions.md)) and re-runs the open tabs, as one that landed does.
+- The newest entry belongs to the collection, not to the tab that wrote. A newer write on that collection that records nothing to undo drops it, so ⌘Z never reaches past the last change: an insert, a partial import, a bulk write over §5's capture ceiling, and a Save as collection on its target. A Script run, a line sent to the shell, or a confirmed `$out`/`$merge`, whose target the renderer can't name, drops every entry on its Connection. A write that changed nothing (an import that landed no document) keeps it. Any document write that fails with `NETWORK` (an insert or Import, with or without a count, an edit in the Document Editor or in place, a delete or an update of one or many) drops it too, because it may have landed.
+- After an undo lands, every open tab on that collection re-runs, whichever tab ran it and whether or not the tab that wrote is still open. A Revert in the audit log (§8) does the same when it lands or fails with `NETWORK`; for a rename, that is the tabs on the old name and on the new one. A refused Revert re-runs nothing.
 - Nothing is added to the main process: both entry points call the existing undo channel with the newest entry the renderer already holds for that collection.
 
 ### Acceptance criteria
@@ -311,10 +313,12 @@ Undo existed only as a button on an 8-second toast. Once the toast left, the onl
 - ⌘Z in the filter editor undoes typing, not the write.
 - `Undo last change` is present after a write and absent once it is undone or expired.
 - A refused undo reports why and removes the item; a transient failure reports why and keeps it.
+- An undo that loses its connection reports why, keeps the item and re-runs every open tab on the collection.
+- A Revert in the audit log that landed, or lost its connection, re-runs every open tab on the collections it changed.
 - After an insert, or a write too large to capture, on the same collection, ⌘Z does nothing and the item is gone.
 - An undo run from a second tab on the collection re-runs both tabs, and the second alone once the writing tab is closed.
 
 ### Test cases
 
-- **Component**: ⌘Z on the results calls undo for the newest entry; ⌘Z inside a text field and under a dialog does not; the menu item's presence and label follow the entry's state.
+- **Component**: ⌘Z on the results calls undo for the newest entry; ⌘Z inside a text field and under a dialog does not; the menu item's presence and label follow the entry's state; an undo and a Revert that fail with `NETWORK` re-run the open tabs, and a refused one does not; a Revert of a rename re-runs the tabs under both names.
 - **E2E**: edit a document, wait for the toast to leave, press ⌘Z, and read the original value.

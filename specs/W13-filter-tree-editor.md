@@ -195,6 +195,16 @@ plain string/number/boolean/null, `{$oid}`, `{$date}`, `{$numberLong}`,
 that case is already raw per §2a), and homogeneous arrays of those for the
 array-value ops.
 
+The same rule holds for a value that arrives by "Add to filter" or a drag: one a
+row cannot hold exactly (an object, binary, a regex, `""`, `NaN`, a number JSON
+cannot carry) becomes the raw clause `{ field: { $eq: value } }`, never a row
+holding its JSON as text. Dropped on a row it replaces that row, except `""`,
+which a list takes.
+
+A clause on a field whose name is blank (`""`, `" "`), which MongoDB allows, is
+one raw node whatever its value: a row with a blank field is pending (§5) and
+prints nothing, so it would drop the clause and widen the filter.
+
 The value→(valType, text) inference is the inverse of `buildTypedValue`,
 adapted from the `guessValType` / `valueToString` helpers currently inside
 `parseMqlToBuilder` (`builder.ts` lines ~462–508) — those helpers move into
@@ -578,6 +588,47 @@ unchanged.
 - The advanced grid (projection / sort / skip / limit) stays and becomes the
   **sole** editor for those fields — see §7.
 
+### 6b. A field whose own name holds a dot
+
+MongoDB allows a dot inside a field name. A query path reads every dot as
+nesting, so `{ "a.b": 1 }` matches the field `b` under `a` and never a field
+literally named `a.b`. Only an aggregation expression names that field.
+
+- *Add to filter* (tree, table cell, column header) and a drop into the drawer
+  know the field's names, not only its dot-joined path. When one of those names
+  holds a dot, they add a Raw Clause:
+  `{ "$expr": { "$eq": [{ "$getField": "a.b" }, 1] } }` (`literalField.ts`).
+  Every other field gets the condition it always got.
+- The schema's *Filter by this field* (W16 §16.6) and the palette's *Filter by
+  field…* (X07 §13.6) have no value to compare, so they add a Raw Clause that
+  requires the field to be present. When the sample also held the nested path,
+  that clause and the nested path's `$exists` go in one OR group.
+- A name starting with `$` gets the same clauses when it is the first of its
+  path: a query reads it there as an operator. Below the first it is a plain
+  name, and the field keeps its row.
+- It is a Raw Clause, edited as JSON, not a condition row: a row's field box
+  holds a query path, which cannot say this name.
+- A drop of such a field on an existing row replaces it, asking first only when
+  that row is itself a non-empty Raw Clause, as any drop does. It never merges:
+  a row on `a.b` is a condition on the nested path.
+- The value is compared whole. A number in the path is an array index, or a key
+  where the document holds an object there, as in a query path.
+- `$getField` needs MongoDB 5.0; an older server refuses the query and the
+  results show its error. No index serves the clause, because none can be built
+  on such a name.
+- A path typed by hand, in the bar or in a row, still means nesting.
+- A find sort and an index have no `$getField`, so nothing correct can be sent
+  for such a field. The Table header does not sort by it and its menu's two sort
+  items are disabled, a drop on Sort is refused with a message, and the schema's
+  *Create index on this field* is disabled (W16 §16.6). Each says why. A sort
+  typed on that path is a sort on the nested field, so the header draws no arrow
+  on this column for it.
+- A projection's exclusion cannot name it either, so *Hide column* and its box
+  in the Project list are off as well (W14 §11.5).
+- The same actions are off, with their own reason, for a path holding an empty
+  name or one that starts with `$`: MongoDB takes neither in a sort, an index or
+  a projection. `$id`, `$ref` and `$db`, the fields of a DBRef, it does take.
+
 ## 7. Single owner, single Run
 
 Today sort, limit, and projection are editable in both the drawer and the bar,
@@ -752,6 +803,7 @@ Retired test ids and controls, so the churn isn't a surprise:
 - *Negate (NOT)* and *Negate group* wrap the node in a one-child `$nor`, shown as NOT; *Remove negation* restores the node.
 - A NOT re-parses as the same NOT group, a top-level one included.
 - *Add to filter* from Tree or Table view requires the new condition of the whole filter: with a root `$or` or `$nor` it is ANDed beside the root group, never added inside it.
+- *Add to filter* on, or a drop of, a field literally named `a.b` writes a `$getField` clause that finds that field and not a nested `a` → `b`; dropped on a row for the nested `a.b` it replaces that row (§6b).
 - *Insert condition above / below* adds a blank row at that position, focused, without changing `queryRaw`.
 - Undo and redo step the tree and `queryRaw` back and forth; typing into one box is one step; an outside text edit clears the history.
 - An edit whose print fails leaves `queryRaw` untouched and shows the message on that row.
@@ -807,6 +859,9 @@ Retired test ids and controls, so the churn isn't a surprise:
 - `unwrapGroup(wrapInGroup(t, p, '$nor'), p)` is `t` for any node of any tree.
 - `k` undos then `k` redos return the same present; `past` never exceeds the cap.
 
+### Unit and integration — `tests/unit/literal-field.spec.ts`, `tests/integration/literal-field-match.spec.ts`
+- §6b's clause for each kind of name and value; on a real server it matches the literal field only, through objects and array indexes, and fails on no document shape.
+
 ### Unit — `tests/unit/filterHistory.spec.ts`
 - Push, coalescing by key, undo/redo identity on empty, the cap, and undo/redo forgetting the last key.
 
@@ -821,11 +876,14 @@ Retired test ids and controls, so the churn isn't a surprise:
 - **filter-tree-print-failure.spec.tsx**: a bad value leaves `queryRaw` untouched and surfaces the row message.
 - **saved-legacy-payload.spec.tsx**: the §8 shim — legacy payload hydrates to its original filter.
 - **builder-drag-merge-replace.spec.tsx**: the group-with strip — hidden until a field is over a row; a drop on it makes the OR (under AND) or AND (under OR) group; a raw row's clause kept without a confirm; gone on `dragend`; never shown read-only.
+- **table-view-quick-sort**, **result-view-menus**, **query-bar-sort-drop**: a Table column named `a.b`, its menu and a drop of it on Sort do not sort and say why; a nested `a.b` dropped on Sort still does (§6b).
 - **drawer-tree-presentation.spec.tsx**: the root's labelled add and its menu, a starter from the menu landing below existing rows, and the status line's row counts.
 
 ### E2E
 - **workspace-filter-tree.e2e.ts**: open a seeded collection → build `(a AND (b OR c))` in the drawer → Run → results → hand-edit the bar to an `$elemMatch` → the drawer shows a raw clause rather than disabling → Run still works. A second test switches a condition off and runs without it, keeps it across a switch to another tab and back, then negates it and runs NOT.
 - **filter-tree-group-with-drop.e2e.ts**: a real held drag over the only root condition and onto its group-with strip makes an `$or` of the two; a drag that passes a nested row's strip on its way to the group's own strip still lands in that group.
+- **dotted-field-sort-index.e2e.ts**: a field named `a.b` cannot be sorted by or hidden from its header, header menu or a drag, and has no index action in the schema (§6b).
+- **dotted-field-filter.e2e.ts**: a field named `a.b` filtered from the tree, from a table cell, by a drag and from the schema finds the documents that hold it (§6b).
 - **workspace-filter-tree.e2e.ts** also holds §6's fixed regions: the add control, the list and the bottom row keep their bounding boxes across 12 added rows, and the list takes the overflow.
 
 ## 12. Spec migration

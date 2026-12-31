@@ -476,7 +476,7 @@ export interface FindInput extends FindMatchOptions {
   skip: number;
   ejsonRelaxed?: boolean;
   cancelToken?: string;
-  /** Lowers the find's 30 s server-side cap; a larger value is clamped to it. */
+  /** Lowers Query time limit (X01 §4) for this find; a larger value is clamped to it. */
   maxTimeMS?: number;
 }
 
@@ -1018,6 +1018,12 @@ export interface AggregationTabState {
 export interface SchemaSampleEntry {
   /** Dotted field path. Top-level fields have no dots. */
   path: string;
+  /**
+   * Every way the sample spelled `path`, as field names from the root. Present
+   * only when one of those names holds a dot of its own (`["a.b"]`), which
+   * `path` alone cannot tell from nesting (`["a", "b"]`).
+   */
+  segmentations?: string[][];
   /** Frequency in [0, 1] across the sampled documents. */
   frequency: number;
   /** BSON-shaped type histogram (counts), e.g. { string: 8, null: 2 }. */

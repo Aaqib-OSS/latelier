@@ -38,11 +38,29 @@ export function isExactSentinel(obj: Record<string, unknown>): boolean {
   return false;
 }
 
+/** The last millisecond a JavaScript Date can hold, either side of 1970. */
+const MAX_DATE_MS = 8.64e15;
+
+/**
+ * MongoDB stores dates JavaScript cannot hold. Main sends the stored number;
+ * bson reads it as an Invalid Date, writes that as `"NaN"`, and then refuses
+ * its own text, which would keep a document holding one from opening at all.
+ * Read here it stays an Invalid Date, so an edit elsewhere in the document
+ * leaves it alone; main refuses to write it (`electron/mongo/ejson.ts`).
+ */
+export function isOutOfRangeDate(obj: Record<string, unknown>): boolean {
+  const ms = (obj.$date as { $numberLong?: unknown } | null | undefined)?.$numberLong;
+  return ms === 'NaN' || (typeof ms === 'string' && Math.abs(Number(ms)) > MAX_DATE_MS);
+}
+
 function walkRevive(node: unknown): unknown {
   if (node === null || typeof node !== 'object') return node;
   if (Array.isArray(node)) return (node as unknown[]).map(walkRevive);
   const obj = node as Record<string, unknown>;
-  if (isExactSentinel(obj)) return EJSON.parse(JSON.stringify(obj), { relaxed: false });
+  if (isExactSentinel(obj)) {
+    if (isOutOfRangeDate(obj)) return new Date(Number.NaN);
+    return EJSON.parse(JSON.stringify(obj), { relaxed: false });
+  }
   // Object.create(null), not {} — a field literally named `__proto__` whose
   // value revives to a BSON object (ObjectId, Date, Int32, …) would otherwise
   // hit the `__proto__` accessor on a `{}` literal: `result[k] = v` silently

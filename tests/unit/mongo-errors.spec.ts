@@ -1,12 +1,19 @@
 import { describe, it, expect } from 'vitest';
 import {
+  assertExplainFinished,
   classifyIfDriverError,
   classifyMongoOpError,
   isMaxTimeMSExpired,
 } from '../../electron/mongo/errors';
 import { ObjectId, Decimal128 } from 'bson';
 import { AppError, MongoOpError, ValidationError } from '../../electron/errors';
-import { MongoNetworkTimeoutError } from 'mongodb';
+import {
+  type BulkWriteResult,
+  MongoBulkWriteError,
+  MongoNetworkError,
+  MongoNetworkTimeoutError,
+  MongoRuntimeError,
+} from 'mongodb';
 
 /**
  * `classifyMongoOpError` is the single seam a raw driver error crosses on its
@@ -47,11 +54,23 @@ describe('classifyMongoOpError', () => {
     { what: 'MongoNetworkError', err: { name: 'MongoNetworkError' }, code: 'NETWORK' },
     { what: 'MongoNetworkTimeoutError', err: { name: 'MongoNetworkTimeoutError' }, code: 'NETWORK' },
 
-    // An operation that found no server to run on (a read preference no
-    // member can serve) is not a query that ran too long: TIMEOUT would get
-    // QueryService's "stopped after N s, add an index" wording, and would
-    // stop the drawer's live count asking that collection again.
-    { what: 'MongoServerSelectionError', err: { name: 'MongoServerSelectionError' }, code: 'MONGO_ERROR' },
+    // A write the driver sends again after a lost connection ends with this
+    // when no server is left, though the first attempt may have landed. Never
+    // TIMEOUT, which would say that the query itself ran too long.
+    { what: 'MongoServerSelectionError', err: { name: 'MongoServerSelectionError' }, code: 'NETWORK' },
+
+    // Every way the driver says the connection went away under an operation.
+    // Only NETWORK tells the renderer that a write may have landed.
+    ...[
+      'MongoClientClosedError',
+      'MongoTopologyClosedError',
+      'MongoExpiredSessionError',
+      'MongoNotConnectedError',
+      'MongoServerClosedError',
+      'MongoPoolClosedError',
+      'MongoPoolClearedError',
+      'PoolClearedOnNetworkError',
+    ].map((name) => ({ what: name, err: { name }, code: 'NETWORK' })),
 
     { what: 'anything unrecognized', err: { code: 999999 }, code: 'MONGO_ERROR' },
   ];
@@ -192,6 +211,40 @@ describe('classifyMongoOpError', () => {
     expect(out.details).toMatchObject({ insertedCount: 5 });
   });
 
+  const bulkError = (cause: ConstructorParameters<typeof MongoBulkWriteError>[0]) =>
+    new MongoBulkWriteError(cause, { insertedCount: 0 } as BulkWriteResult);
+
+  it.each([
+    ['MongoNetworkError', new MongoNetworkError('connection closed')],
+    ['MongoNetworkTimeoutError', new MongoNetworkTimeoutError('timed out')],
+  ])('classifies a %s wrapped by a bulk write as NETWORK, keeping a known count', (_name, cause) => {
+    const out = classifyMongoOpError(bulkError(cause), { insertedCount: 5 });
+    expect(out.code).toBe('NETWORK');
+    expect(out.message).toBe(cause.message);
+    expect(out.details).toEqual({ insertedCount: 5 });
+  });
+
+  it('leaves out a count of zero after a lost connection, and keeps it otherwise', () => {
+    const lost = classifyMongoOpError(bulkError(new MongoNetworkError('x')), { insertedCount: 0 });
+    expect(lost.details).toBeUndefined();
+    const refused = classifyMongoOpError(bulkError({ message: 'dup', code: 11000 }), { insertedCount: 0 });
+    expect(refused.details).toEqual({ insertedCount: 0, mongoCode: 11000 });
+  });
+
+  it.each([
+    ['a duplicate key', bulkError({ message: 'dup', code: 11000 }), 'CONFLICT'],
+    ['a refused document', bulkError({ message: 'failed validation', code: 121 }), 'VALIDATION'],
+    ['another driver error', bulkError(new MongoRuntimeError('x')), 'MONGO_ERROR'],
+    ['no wrapped error', { name: 'MongoBulkWriteError', message: 'x' }, 'MONGO_ERROR'],
+  ])('keeps the code of %s from a bulk write', (_what, err, code) => {
+    expect(classifyMongoOpError(err).code).toBe(code);
+  });
+
+  it('reads the wrapped name only from a bulk write error', () => {
+    const err = { name: 'MongoServerError', message: 'x', errorResponse: { name: 'MongoNetworkError' } };
+    expect(classifyMongoOpError(err).code).toBe('MONGO_ERROR');
+  });
+
   it('classifies a real MongoNetworkTimeoutError instance as NETWORK', () => {
     const err = new MongoNetworkTimeoutError('timeout');
     const out = classifyMongoOpError(err);
@@ -310,4 +363,23 @@ describe('isMaxTimeMSExpired', () => {
       expect(isMaxTimeMSExpired(c.err)).toBe(c.expected);
     });
   }
+});
+
+describe('assertExplainFinished', () => {
+  it('throws TIMEOUT with the server message for an explain the time limit cut short', () => {
+    const cut = { executionStats: { executionSuccess: false, errorCode: 50, errorMessage: 'operation exceeded time limit' } };
+    let thrown: unknown;
+    try {
+      assertExplainFinished(cut);
+    } catch (e) {
+      thrown = e;
+    }
+    expect(thrown).toMatchObject({ code: 'TIMEOUT', message: 'operation exceeded time limit' });
+  });
+
+  it('accepts a finished explain, one with no execution stats, and one that failed for another reason', () => {
+    for (const plan of [{}, { executionStats: {} }, { executionStats: { errorCode: 292, errorMessage: 'memory' } }]) {
+      expect(() => assertExplainFinished(plan)).not.toThrow();
+    }
+  });
 });

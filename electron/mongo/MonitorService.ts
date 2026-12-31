@@ -34,7 +34,7 @@ interface RawOp {
  * of it is audited (ADR 0002).
  *
  * `currentOp` and `killOp` run over a control client of their own, like
- * `AggregationService.killWrite`: on the pooled client they would queue behind
+ * `AggregationService.killSent`: on the pooled client they would queue behind
  * any op holding the pool's last connection, which is exactly the op a user
  * opens this tab to see and stop. Profiler reads and writes stay pooled.
  */
@@ -126,7 +126,7 @@ export class MonitorService {
     if (input.slowms !== undefined) cmd.slowms = input.slowms;
     const client = await w.client();
     try {
-      await client.db(input.dbName).command(cmd);
+      await w.outlasting(STATS_TIMEOUT_MS, client.db(input.dbName), (db) => db.command(cmd));
       return { ok: true };
     } catch (err) {
       throw classifyMongoOpError(err);

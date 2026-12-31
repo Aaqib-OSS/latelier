@@ -7,16 +7,33 @@ import { auditRecordFor } from '../ipc/auditChannels.ts';
 import { AppError, NotFoundError, SystemError } from '../errors.ts';
 import type { MongoPool } from '../mongo/MongoPool.ts';
 import type { Logger } from '../log.ts';
-import { ejsonParse, ejsonStringify } from '../mongo/ejson.ts';
+import { boundEveryBatch } from '../mongo/cursorBounds.ts';
 import { classifyMongoOpError } from '../mongo/errors.ts';
-import { QUERY_TIMEOUT_MS } from '../mongo/timeouts.ts';
+import { QUERY_TIMEOUT_MS, queryBounds } from '../mongo/timeouts.ts';
 import type { UndoStore } from './UndoStore.ts';
-import { asStored, assertUndoable, undoCaptureOf, EXACT_BSON, importDigest, type UndoCapture } from '../mongo/undo.ts';
+import {
+  asBytes,
+  documentFrom,
+  idKey,
+  idKeyOf,
+  idOf,
+  RAW_BSON,
+  sameBytes,
+  serverClockFields,
+  withEmptyTimestamps,
+} from '../mongo/storedDocument.ts';
+import { assertRestorable, assertUndoable, matchesDigest, undoCaptureOf, type UndoCapture } from '../mongo/undo.ts';
 
 /** Ids are chunked into reads/deletes this large — matches `insertBatch`'s write-side batch size. */
 const UNDO_ID_CHUNK = 1000;
 
 const DEFAULT_LIST_LIMIT = 100;
+
+/** What every Undo read and write runs under, so a slow one that lands is not reported as failed and left to be undone twice. */
+type UndoBounds = ReturnType<typeof queryBounds>;
+
+/** The filter that matches `doc` only while it still equals what is stored. */
+const unchanged = (doc: Document): Document => ({ _id: idOf(doc), $expr: { $eq: ['$$ROOT', { $literal: doc }] } });
 
 function toEntry(row: AuditRow, undoable: boolean): AuditEntry {
   return {
@@ -54,22 +71,20 @@ export class AuditService {
   }
 
   /**
-   * The capture as stored, or null when there is none or it would not read
-   * back — a document the EJSON reviver refuses (a UUID Binary of the wrong
-   * length, a regex JS can't compile) would only ever offer an Undo that fails.
+   * The capture, or null when there is none or it holds a document that could
+   * not be written back exactly: it would only ever offer an Undo that fails.
    */
-  private restorableUndoJson(undo: UndoCapture | undefined): string | null {
+  private restorable(undo: UndoCapture | undefined): UndoCapture | null {
     if (!undo) return null;
-    const json = ejsonStringify(undo);
     try {
-      ejsonParse(json);
+      assertRestorable(undo);
     } catch (err) {
-      this.log?.warn('audit.capture', 'Pre-image would not read back; this Operation cannot be undone', {
+      this.log?.warn('audit.capture', 'Pre-image could not be written back; this Operation cannot be undone', {
         message: err instanceof Error ? err.message : String(err),
       });
       return null;
     }
-    return json;
+    return undo;
   }
 
   /**
@@ -91,7 +106,7 @@ export class AuditService {
     if (!rec) return null;
     // A failure can still carry a capture: an import that stops part-way
     // attaches one for the batches that fully landed before it.
-    const undoJson = this.restorableUndoJson(undoCaptureOf(envelope.ok ? envelope.data : thrown));
+    const capture = this.restorable(undoCaptureOf(envelope.ok ? envelope.data : thrown));
     const id = randomUUID();
     this.repo.insert({
       id,
@@ -104,11 +119,11 @@ export class AuditService {
       error_code: rec.errorCode,
       ran_at: new Date(startedAt).toISOString(),
       duration_ms: durationMs,
-      reversible: undoJson !== null ? 1 : 0,
+      reversible: capture !== null ? 1 : 0,
       undone_at: null,
     });
-    if (undoJson === null) return null;
-    this.store.put(id, rec.connectionId, undoJson);
+    if (capture === null) return null;
+    this.store.put(id, rec.connectionId, capture);
     return id;
   }
 
@@ -119,27 +134,28 @@ export class AuditService {
   async undo(input: { entryId: string }): Promise<UndoResult> {
     const row = this.repo.findForUndo(input.entryId);
     if (!row) throw new NotFoundError(`audit entry ${input.entryId} not found`);
-    const held = { ...row, undo_json: this.store.get(input.entryId) ?? null };
+    const held = { ...row, capture: this.store.get(input.entryId) };
     assertUndoable(held);
     // Refuses a Connection made read-only since the Operation ran.
     const w = this.pool.write(row.connection_id);
-    const capture = ejsonParse<UndoCapture>(held.undo_json);
+    const { capture } = held;
     let result: UndoResult;
     try {
+      const db = await w.db(row.db_name);
+      const bounds = queryBounds(QUERY_TIMEOUT_MS, db.client.options.socketTimeoutMS);
       if (row.op === 'collectionRename') {
-        const db = await w.db(row.db_name);
         // A collection already holding `fromName` fails on the driver's own
         // duplicate-namespace check and surfaces as the existing error path.
-        await db.renameCollection(capture.toName!, capture.fromName!, { maxTimeMS: QUERY_TIMEOUT_MS });
+        await db.renameCollection(capture.toName!, capture.fromName!, bounds);
         result = { restored: 1, skipped: 0 };
       } else {
-        const coll = (await w.db(row.db_name)).collection(row.collection!);
+        const coll = db.collection(row.collection!);
         if (row.op === 'deleteOne') {
           // A reused `_id` fails on the unique index and surfaces as CONFLICT.
-          await coll.insertOne(capture.preImage!, { maxTimeMS: QUERY_TIMEOUT_MS });
+          await coll.insertOne(documentFrom(capture.preImage!), bounds);
           result = { restored: 1, skipped: 0 };
         } else if (row.op === 'updateOne' && capture.postImage) {
-          const matched = await this.compareAndReplace(coll, capture.postImage, capture.preImage!);
+          const matched = await this.compareAndReplace(coll, bounds, capture.postImage, capture.preImage!);
           if (matched === 0) {
             throw new SystemError(
               'AUDIT_TARGET_CHANGED',
@@ -148,13 +164,13 @@ export class AuditService {
           }
           result = { restored: 1, skipped: 0 };
         } else if (row.op === 'insertMany') {
-          result = await this.restoreInserted(coll, capture.insertedDocs ?? []);
+          result = await this.restoreInserted(coll, bounds, capture.insertedDocs ?? []);
         } else if (row.op === 'deleteMany') {
-          result = await this.restoreDeleted(coll, capture.preImages ?? []);
+          result = await this.restoreDeleted(coll, bounds, capture.preImages ?? []);
         } else if (row.op === 'updateMany') {
-          result = await this.restoreUpdated(coll, capture.preImages ?? [], capture.postImages ?? []);
+          result = await this.restoreUpdated(coll, bounds, capture.preImages ?? [], capture.postImages ?? []);
         } else if (row.op === 'import') {
-          result = await this.restoreImported(coll, capture.importedIds ?? [], capture.digests ?? []);
+          result = await this.restoreImported(coll, bounds, capture.importedIds ?? [], capture.digests ?? []);
         } else {
           throw new SystemError('INTERNAL', `undo of ${row.op} is not supported`);
         }
@@ -174,12 +190,16 @@ export class AuditService {
    * `$$ROOT` equality is field-order and type-bracket exact; only a
    * numerically equal type change (1 → 1.0) slips past it. Returns the
    * matched count, 0 meaning the target changed since.
+   *
+   * An update pipeline rather than `replaceOne`: the server refuses a
+   * replacement document with a `$`-prefixed top-level field, which a stored
+   * document may have.
    */
-  private async compareAndReplace(coll: Collection, postImage: Document, preImage: Document): Promise<number> {
-    const result = await coll.replaceOne(
-      { _id: postImage._id, $expr: { $eq: ['$$ROOT', { $literal: postImage }] } },
-      preImage,
-      { maxTimeMS: QUERY_TIMEOUT_MS },
+  private async compareAndReplace(coll: Collection, bounds: UndoBounds, postImage: Uint8Array, preImage: Uint8Array): Promise<number> {
+    const result = await coll.updateOne(
+      unchanged(documentFrom(postImage)),
+      [{ $replaceWith: { $literal: documentFrom(preImage) } }],
+      bounds,
     );
     return result.matchedCount;
   }
@@ -191,27 +211,29 @@ export class AuditService {
    * `restoreDeleted`/`restoreUpdated`; Undo must never discard an edit made
    * after the insert it didn't know about.
    */
-  private async restoreInserted(coll: Collection, docs: Document[]): Promise<UndoResult> {
+  private async restoreInserted(coll: Collection, bounds: UndoBounds, docs: Uint8Array[]): Promise<UndoResult> {
     if (docs.length === 0) return { restored: 0, skipped: 0 };
-    const ids = docs.map((d) => d._id);
-    const current = await coll.find({ _id: { $in: ids } } as Document, { ...EXACT_BSON, maxTimeMS: QUERY_TIMEOUT_MS }).toArray();
-    const currentById = new Map(current.map((d) => [ejsonStringify(d._id), d]));
-    const toDelete: Document[] = [];
+    const ids = docs.map((d) => idOf(documentFrom(d)));
+    const current = await boundEveryBatch(
+      coll.find({ _id: { $in: ids } } as Document, { ...RAW_BSON, ...bounds }),
+      bounds,
+    ).toArray();
+    const currentById = new Map(current.map(asBytes).map((d) => [idKey(d), d]));
+    const toDelete: Uint8Array[] = [];
     let skipped = 0;
     for (const doc of docs) {
-      const cur = currentById.get(ejsonStringify(doc._id));
+      const cur = currentById.get(idKey(doc));
       // Exact-value match, not just "still present" — an insert that was
       // then edited must survive Undo, not get silently discarded because
-      // its _id is still the one this entry created. The capture is already
-      // in stored form (`asStored`); running it again is a no-op on one that
-      // is, and brings `_id` to the front of one that isn't.
-      if (cur !== undefined && ejsonStringify(cur) === ejsonStringify(asStored(doc))) {
+      // its _id is still the one this entry created. The capture is what was
+      // sent, so the fields the server fills in are left out of it.
+      if (cur !== undefined && sameBytes(withEmptyTimestamps(cur, serverClockFields(doc)), doc)) {
         toDelete.push(cur);
       } else {
         skipped++;
       }
     }
-    const deleted = await this.deleteIfUnchanged(coll, toDelete);
+    const deleted = await this.deleteIfUnchanged(coll, bounds, toDelete);
     return { restored: deleted, skipped: skipped + (toDelete.length - deleted) };
   }
 
@@ -224,13 +246,11 @@ export class AuditService {
    * document, unordered, so the driver splits the batch by size instead of
    * one `$or` filter growing past a command's limit. Returns how many went.
    */
-  private async deleteIfUnchanged(coll: Collection, docs: Document[]): Promise<number> {
+  private async deleteIfUnchanged(coll: Collection, bounds: UndoBounds, docs: Uint8Array[]): Promise<number> {
     if (docs.length === 0) return 0;
     const result = await coll.bulkWrite(
-      docs.map((doc) => ({
-        deleteOne: { filter: { _id: doc._id, $expr: { $eq: ['$$ROOT', { $literal: doc }] } } },
-      })),
-      { ordered: false, maxTimeMS: QUERY_TIMEOUT_MS },
+      docs.map((doc) => ({ deleteOne: { filter: unchanged(documentFrom(doc)) } })),
+      { ordered: false, ...bounds },
     );
     return result.deletedCount;
   }
@@ -240,10 +260,10 @@ export class AuditService {
    * `ordered: false` so one revived `_id` doesn't block the rest, and reports
    * `{restored, skipped}` honestly rather than failing the whole batch.
    */
-  private async restoreDeleted(coll: Collection, docs: Document[]): Promise<UndoResult> {
+  private async restoreDeleted(coll: Collection, bounds: UndoBounds, docs: Uint8Array[]): Promise<UndoResult> {
     if (docs.length === 0) return { restored: 0, skipped: 0 };
     try {
-      const result = await coll.insertMany(docs, { ordered: false, maxTimeMS: QUERY_TIMEOUT_MS });
+      const result = await coll.insertMany(docs.map(documentFrom), { ordered: false, ...bounds });
       return { restored: result.insertedCount, skipped: docs.length - result.insertedCount };
     } catch (err) {
       // A partial insert is only a legitimate skip when every failure was a
@@ -270,23 +290,24 @@ export class AuditService {
    * A document edited or removed since counts as `skipped`, same honesty as
    * `restoreInserted`/`restoreDeleted`.
    */
-  private async restoreImported(coll: Collection, ids: unknown[], digests: string[]): Promise<UndoResult> {
+  private async restoreImported(coll: Collection, bounds: UndoBounds, ids: unknown[], digests: string[]): Promise<UndoResult> {
     if (ids.length === 0) return { restored: 0, skipped: 0 };
     let restored = 0;
     let skipped = 0;
     for (let i = 0; i < ids.length; i += UNDO_ID_CHUNK) {
       const idChunk = ids.slice(i, i + UNDO_ID_CHUNK);
-      const digestByKey = new Map(idChunk.map((id, j) => [ejsonStringify(id), digests[i + j]!]));
-      const current = await coll
-        .find({ _id: { $in: idChunk } } as Document, { ...EXACT_BSON, maxTimeMS: QUERY_TIMEOUT_MS })
-        .toArray();
-      const toDelete: Document[] = [];
-      for (const doc of current) {
-        const key = ejsonStringify(doc._id);
-        if (importDigest(doc) === digestByKey.get(key)) toDelete.push(doc);
+      const digestByKey = new Map(idChunk.map((id, j) => [idKeyOf(id), digests[i + j]!]));
+      const current = await boundEveryBatch(
+        coll.find({ _id: { $in: idChunk } } as Document, { ...RAW_BSON, ...bounds }),
+        bounds,
+      ).toArray();
+      const toDelete: Uint8Array[] = [];
+      for (const doc of current.map(asBytes)) {
+        const digest = digestByKey.get(idKey(doc));
+        if (digest !== undefined && matchesDigest(doc, digest)) toDelete.push(doc);
       }
       skipped += idChunk.length - toDelete.length;
-      const deleted = await this.deleteIfUnchanged(coll, toDelete);
+      const deleted = await this.deleteIfUnchanged(coll, bounds, toDelete);
       restored += deleted;
       skipped += toDelete.length - deleted;
     }
@@ -300,11 +321,11 @@ export class AuditService {
    * `restoreDeleted`. Bounded to the same ≤1000-document capture ceiling, so
    * this never runs unbounded.
    */
-  private async restoreUpdated(coll: Collection, preImages: Document[], postImages: Document[]): Promise<UndoResult> {
+  private async restoreUpdated(coll: Collection, bounds: UndoBounds, preImages: Uint8Array[], postImages: Uint8Array[]): Promise<UndoResult> {
     let restored = 0;
     let skipped = 0;
     for (let i = 0; i < preImages.length; i++) {
-      const matched = await this.compareAndReplace(coll, postImages[i]!, preImages[i]!);
+      const matched = await this.compareAndReplace(coll, bounds, postImages[i]!, preImages[i]!);
       if (matched > 0) restored++;
       else skipped++;
     }

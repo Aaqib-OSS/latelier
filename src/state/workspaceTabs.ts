@@ -23,6 +23,8 @@ import { registerFlusher } from './pendingFlush';
 import { keepsPreview, nextScriptTitle } from '../pages/Workspace/tabActions';
 import { migrateHiddenColumns, migrateHiddenSeed, migrationPatch } from '../pages/Workspace/projectionWriter';
 import { forgetScroll } from '../pages/Workspace/views/scrollMemory';
+import { forgetPasteWarning } from './pasteWarning';
+import { forgetDiscovery } from './referenceDiscovery';
 import { closedTabOf, pushClosed, liveClosed, withoutClosed, type ClosedTab } from './closedTabs';
 
 /**
@@ -222,6 +224,75 @@ export function useWorkspaceTabs(): WorkspaceTabsState {
     pendingPatches.current.delete(id);
   }, []);
 
+  /** The closes main has not answered yet, by tab. */
+  const closingInMain = useRef(new Map<string, Promise<void>>());
+
+  const saveFailureShown = useRef(false);
+  // Sends every pending patch now, dropping the debounce, and resolves once
+  // each save has succeeded or failed. Each `tabs.update` is dispatched
+  // synchronously, so a caller that is about to lose the page (unmount,
+  // `pagehide`) has its edits on the wire before it returns.
+  const flushNow = useCallback(async (): Promise<void> => {
+    if (flushTimer.current) {
+      clearTimeout(flushTimer.current);
+      flushTimer.current = null;
+    }
+    // A tab main is closing keeps its edits here: a save would reach main after
+    // the close, and they are still owed if the close fails.
+    const due = [...pendingPatches.current.entries()].filter(([id]) => !closingInMain.current.has(id));
+    for (const [id] of due) pendingPatches.current.delete(id);
+    const entries = due.filter(([id]) => !closedIds.current.has(id));
+    await Promise.all(
+      entries.map(async ([id, patch]) => {
+        // Result documents stay in renderer memory; main strips them too,
+        // this only avoids shipping them over IPC on every run.
+        const state = stripResultPatch(patch);
+        if (Object.keys(state).length === 0) return;
+        try {
+          await api.tabs.update(id, { state });
+          saveFailureShown.current = false;
+        } catch {
+          // The tab keeps working in memory; only its saved copy is
+          // behind, so tell the user once per outage, not on every flush.
+          if (saveFailureShown.current) return;
+          saveFailureShown.current = true;
+          notify.error('Tab changes could not be saved');
+        }
+      }),
+    );
+  }, []);
+
+  const scheduleFlush = useCallback(() => {
+    if (flushTimer.current) return;
+    flushTimer.current = setTimeout(() => void flushNow(), DEBOUNCE_MS);
+  }, [flushNow]);
+
+  // Every close goes through here. A tab stays listed until the list is read
+  // again, so the user can close one that a single click is already replacing:
+  // main is asked once, and a tab it no longer has is closed.
+  const closeInMain = useCallback(
+    (id: string): Promise<void> => {
+      if (closedIds.current.has(id)) return Promise.resolve();
+      const underWay = closingInMain.current.get(id);
+      if (underWay) return underWay;
+      const ask = async () => {
+        try {
+          await api.tabs.close(id);
+        } catch (err) {
+          if (!isIpcError(err) || err.code !== 'NOT_FOUND') throw err;
+        }
+        forgetClosed(id);
+      };
+      const started = ask().finally(() => {
+        closingInMain.current.delete(id);
+        if (pendingPatches.current.has(id)) scheduleFlush();
+      });
+      closingInMain.current.set(id, started);
+      return started;
+    },
+    [forgetClosed, scheduleFlush],
+  );
+
   const activeId = tabs.find((t) => t.isActive)?.id ?? null;
 
   const [previewId, setPreviewId] = useState<string | null>(null);
@@ -269,6 +340,14 @@ export function useWorkspaceTabs(): WorkspaceTabsState {
         });
         return { ...t, state };
       });
+      // A tab gone from the list has closed, whoever closed it: main does so
+      // itself when its Connection is deleted, or a rename lands on an open tab.
+      const open = new Set(migrated.map((t) => t.id));
+      for (const { id } of listed.current) {
+        if (open.has(id)) continue;
+        forgetPasteWarning(id);
+        forgetDiscovery(id);
+      }
       listed.current = migrated;
       setTabs((prev) => carryResultFields(prev, migrated));
       setError(null);
@@ -362,8 +441,7 @@ export function useWorkspaceTabs(): WorkspaceTabsState {
         // The new tab is already in front, so closing the old one never
         // hands focus to a neighbour first.
         if (replaced && listed.current.some((t) => t.id === replaced)) {
-          await api.tabs.close(replaced);
-          forgetClosed(replaced);
+          await closeInMain(replaced);
           await refresh();
         }
         return tab;
@@ -374,7 +452,7 @@ export function useWorkspaceTabs(): WorkspaceTabsState {
       openChain.current = result.catch(() => undefined);
       return result;
     },
-    [openCollectionTab, keepTab, setPreview, refresh, forgetClosed],
+    [openCollectionTab, keepTab, setPreview, refresh, closeInMain],
   );
 
   const openAggregation: WorkspaceTabsState['openAggregation'] = useCallback(
@@ -473,12 +551,11 @@ export function useWorkspaceTabs(): WorkspaceTabsState {
     [setClosedList],
   );
 
-  const close = useCallback(
+  const closeOnce = useCallback(
     async (id: string) => {
       keepTab(id);
       const closing = openTabsNow().find((t) => t.id === id);
-      await api.tabs.close(id);
-      forgetClosed(id);
+      await closeInMain(id);
       // Recorded the moment main has closed it, before the refresh: from here
       // the renderer's copy of the source is the only one left.
       const entry = closing ? noteClosed(closing) : null;
@@ -495,7 +572,22 @@ export function useWorkspaceTabs(): WorkspaceTabsState {
         });
       }
     },
-    [refresh, keepTab, openTabsNow, noteClosed, forgetClosed],
+    [refresh, keepTab, openTabsNow, noteClosed, closeInMain],
+  );
+
+  // A tab stays listed until main has closed it and the list is read again. A
+  // second ⌘W or × in between joins the close under way: main no longer knows
+  // the tab and would refuse it.
+  const closing = useRef(new Map<string, Promise<void>>());
+  const close = useCallback(
+    (id: string): Promise<void> => {
+      const underWay = closing.current.get(id);
+      if (underWay) return underWay;
+      const started = closeOnce(id).finally(() => closing.current.delete(id));
+      closing.current.set(id, started);
+      return started;
+    },
+    [closeOnce],
   );
 
   const closeForConnection = useCallback(async (connectionId: string) => {
@@ -524,9 +616,8 @@ export function useWorkspaceTabs(): WorkspaceTabsState {
     // recorded for ⌘⇧T (W01 §14.8), a failed close not being closed.
     await Promise.all(
       toClose.map((t) =>
-        api.tabs.close(t.id).then(
+        closeInMain(t.id).then(
           () => {
-            forgetClosed(t.id);
             noteClosed(latest.get(t.id) ?? t);
           },
           (err: unknown) => logFailure('closing a tab', err),
@@ -534,7 +625,7 @@ export function useWorkspaceTabs(): WorkspaceTabsState {
       ),
     );
     await refresh();
-  }, [refresh, noteClosed, openTabsNow, forgetClosed]);
+  }, [refresh, noteClosed, openTabsNow, closeInMain]);
 
   const closeForNamespace: WorkspaceTabsState['closeForNamespace'] = useCallback(
     async ({ connectionId, dbName, collection }) => {
@@ -560,18 +651,14 @@ export function useWorkspaceTabs(): WorkspaceTabsState {
       }
       await Promise.all(
         matches.map((t) =>
-          api.tabs
-            .close(t.id)
-            .then(() => {
-              forgetClosed(t.id);
-              forgetScroll(t.id);
-            })
+          closeInMain(t.id)
+            .then(() => forgetScroll(t.id))
             .catch((err) => logFailure('closing a tab', err)),
         ),
       );
       await refresh();
     },
-    [refresh, forgetClosed],
+    [refresh, closeInMain],
   );
 
   const retargetCollection: WorkspaceTabsState['retargetCollection'] = useCallback(
@@ -646,43 +733,6 @@ export function useWorkspaceTabs(): WorkspaceTabsState {
     });
     await api.tabs.setPinned({ id, pinned });
   }, [keepTab]);
-
-  const saveFailureShown = useRef(false);
-  // Sends every pending patch now, dropping the debounce, and resolves once
-  // each save has succeeded or failed. Each `tabs.update` is dispatched
-  // synchronously, so a caller that is about to lose the page (unmount,
-  // `pagehide`) has its edits on the wire before it returns.
-  const flushNow = useCallback(async (): Promise<void> => {
-    if (flushTimer.current) {
-      clearTimeout(flushTimer.current);
-      flushTimer.current = null;
-    }
-    const entries = [...pendingPatches.current.entries()].filter(([id]) => !closedIds.current.has(id));
-    pendingPatches.current.clear();
-    await Promise.all(
-      entries.map(async ([id, patch]) => {
-        // Result documents stay in renderer memory; main strips them too,
-        // this only avoids shipping them over IPC on every run.
-        const state = stripResultPatch(patch);
-        if (Object.keys(state).length === 0) return;
-        try {
-          await api.tabs.update(id, { state });
-          saveFailureShown.current = false;
-        } catch {
-          // The tab keeps working in memory; only its saved copy is
-          // behind, so tell the user once per outage, not on every flush.
-          if (saveFailureShown.current) return;
-          saveFailureShown.current = true;
-          notify.error('Tab changes could not be saved');
-        }
-      }),
-    );
-  }, []);
-
-  const scheduleFlush = useCallback(() => {
-    if (flushTimer.current) return;
-    flushTimer.current = setTimeout(() => void flushNow(), DEBOUNCE_MS);
-  }, [flushNow]);
 
   // Edits still in the debounce would otherwise be lost: on unmount (leaving
   // the Workspace), on `pagehide` (a reload, or the window closing while main

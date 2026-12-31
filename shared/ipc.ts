@@ -397,7 +397,7 @@ export interface IpcApi {
     /**
      * Sharing runs main's privilege check and its dialog. `shared` is the
      * value now in force (a cancelled dialog, or a Connection that is not
-     * open, leaves it `false`); `privilege` is what the check concluded.
+     * open, leaves it as it was); `privilege` is what the check concluded.
      */
     setShared: (input: { connectionId: string; shared: boolean }) => Promise<{ shared: boolean; privilege?: PrivilegeResult }>;
     revokeToken: (input: { id: string }) => Promise<{ ok: true }>;
@@ -786,7 +786,7 @@ export interface IpcApi {
     clear: (input: RowSummaryClearInput) => Promise<void>;
   };
 
-  /** In-process Node REPL reusing the pool's already-open MongoClient — no external mongosh. */
+  /** A Node REPL in a child process; main runs its database calls over a client opened for the session. No external mongosh. */
   mshell: {
     start: (input: { connectionId: string; dbName?: string }) => Promise<ShellSessionInfo>;
     write: (input: { sessionId: string; data: string }) => Promise<void>;

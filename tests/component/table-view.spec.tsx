@@ -172,7 +172,7 @@ describe('TableView — rendering and interaction', () => {
     expect(appleIdx).toBeLessThan(bananaIdx);
   });
 
-  it('sizes a date column to fit a full ISO timestamp and _id and other columns as before', () => {
+  it('sizes a date column to fit its longest usual form and _id and other columns as before', () => {
     const docs = [
       {
         _id: 1,
@@ -181,7 +181,7 @@ describe('TableView — rendering and interaction', () => {
       },
     ];
     const { getByTestId } = renderTable(docs);
-    expect(getByTestId('table-header-createdAt').style.width).toBe('210px');
+    expect(getByTestId('table-header-createdAt').style.width).toBe('236px');
     expect(getByTestId('table-header-_id').style.width).toBe('200px');
     expect(getByTestId('table-header-status').style.width).toBe('160px');
   });
@@ -1200,7 +1200,8 @@ describe('TableView — rendering and interaction', () => {
     it('shows the Edit document tooltip when keyboard focus lands on the icon button', async () => {
       const { getByRole } = renderTable([{ _id: 1, sku: 'a' }]);
 
-      fireEvent.focus(getByRole('button', { name: 'Edit document 1' }));
+      // Really focused: the tooltip asks the button whether its focus is the keyboard's.
+      act(() => getByRole('button', { name: 'Edit document 1' }).focus());
 
       const tip = await screen.findByRole('tooltip');
       expect(tip.textContent).toBe('Edit document');

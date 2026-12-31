@@ -4,7 +4,7 @@ import { themeVars } from '../../theme/themeVars';
 import { confirmDestructive } from '../../utils/confirm';
 import { useDialogFocusReturn } from '../../hooks/useDialogFocusReturn';
 import { SubmitButton } from '../../components/SubmitButton';
-import { api, getErrorMessage } from '../../api/atelier';
+import { api, getErrorMessage, mayHaveWritten } from '../../api/atelier';
 import { logFailure } from '../../utils/rendererLog';
 import { ejsonParse, ejsonStringify, ejsonStringifyReadable, isPlainDocument } from '../../utils/ejson';
 import { refusalMessage } from '../../utils/shellSyntax';
@@ -61,6 +61,8 @@ import {
   rekeySetAfterRemoval,
 } from './editorRowKeys';
 import type { SchemaSampleEntry } from '@shared/types';
+import { formatDateTime } from '../../utils/dateTime';
+import { useTimeZone } from '../../state/timeZone';
 
 type Doc = Record<string, unknown>;
 
@@ -77,6 +79,11 @@ interface EditModeProps extends DocumentEditorBaseProps {
   doc: unknown;
   /** `auditId` is the Reversible entry id of the update, for undo. */
   onSaved: (auditId?: string) => void;
+  /**
+   * Called when a write lost its connection, so it may have landed: refresh
+   * the grid and drop the older undo, but keep the editor open on the draft.
+   */
+  onMaybeWritten?: () => void;
   /**
    * W18 §8 — Quick Edit opens the editor straight at a field it can't edit
    * inline (Date, ObjectId, Object, Array, …) instead of leaving the user to
@@ -107,9 +114,10 @@ interface InsertModeProps extends DocumentEditorBaseProps {
   /**
    * Called instead of `onInserted`/`onClose` when an ordered `insertMany`
    * fails partway through the batch (a duplicate-key error on doc N of an
-   * array leaves docs 0..N-1 persisted). Refresh the grid so the
-   * partially-inserted rows are visible, but keep the editor open so the
-   * user's unresolved text isn't discarded.
+   * array leaves docs 0..N-1 persisted), or when an insert of one or many
+   * loses the connection, so some may have landed. Refresh the grid so any
+   * inserted rows are visible, but keep the editor open so the user's
+   * unresolved text isn't discarded.
    */
   onPartialInsert?: () => void;
 }
@@ -219,6 +227,7 @@ const VALUE_STOP = { 'data-mantine-stop-propagation': 'true' } as const;
 const ROW_SELECTOR = '[data-field-row]';
 
 function FieldRow({ ctx, segments }: { ctx: RowCtx; segments: string[] }) {
+  const timeZone = useTimeZone();
   const T = themeVars;
   const rowRef = React.useRef<HTMLDivElement>(null);
   const valueRef = React.useRef<HTMLElement | null>(null);
@@ -455,7 +464,7 @@ function FieldRow({ ctx, segments }: { ctx: RowCtx; segments: string[] }) {
               size="xs"
               ff="monospace"
               spellCheck={false}
-              description={kind === 'date' && value instanceof Date ? `Local: ${value.toLocaleString()}` : undefined}
+              description={kind === 'date' && value instanceof Date ? `Shown as: ${formatDateTime(value, timeZone)}` : undefined}
               inputWrapperOrder={['label', 'input', 'description', 'error']}
             />
           )}
@@ -666,6 +675,7 @@ type JsonCommit = { kind: 'doc'; doc: Doc } | { kind: 'array'; docs: unknown[] }
 export function DocumentEditor(props: DocumentEditorProps) {
   const { connectionId, dbName, collection, onClose, mode } = props;
   const onSaved = props.mode === 'edit' ? props.onSaved : undefined;
+  const onMaybeWritten = props.mode === 'edit' ? props.onMaybeWritten : undefined;
   const focusPath = props.mode === 'edit' ? props.focusPath : undefined;
   const siblings = props.mode === 'edit' ? props.siblings : undefined;
   const onInserted = props.mode === 'insert' ? props.onInserted : undefined;
@@ -868,6 +878,17 @@ export function DocumentEditor(props: DocumentEditorProps) {
     setList((l) => l.map((d, i) => (i === index ? stored : d)));
   };
 
+  /**
+   * After a failed write. One that may have landed is the collection's last
+   * change, so the undo of a document saved earlier (Save and go) must not be
+   * offered when the editor closes.
+   */
+  const reportFailedWrite = (e: unknown) => {
+    if (!mayHaveWritten(e)) return;
+    if (savedRef.current) savedRef.current = { auditId: undefined };
+    onMaybeWritten?.();
+  };
+
   /** The document as the server has it now: `null` when it is gone, `undefined` when it could not be read. */
   const fetchServerCopy = async (): Promise<Doc | null | undefined> => {
     try {
@@ -909,6 +930,7 @@ export function DocumentEditor(props: DocumentEditorProps) {
       return true;
     } catch (e) {
       setErr(getErrorMessage(e, 'Save failed'));
+      reportFailedWrite(e);
       return false;
     } finally {
       setBusy(false);
@@ -1002,6 +1024,7 @@ export function DocumentEditor(props: DocumentEditorProps) {
       finish();
     } catch (e) {
       setErr(getErrorMessage(e, 'Insert failed'));
+      reportFailedWrite(e);
     } finally {
       setBusy(false);
     }
@@ -1084,6 +1107,8 @@ export function DocumentEditor(props: DocumentEditorProps) {
         onPartialInsert?.();
       } else {
         setErr(base);
+        // What was in flight when the connection dropped may have landed.
+        if (mayHaveWritten(e)) onPartialInsert?.();
       }
     } finally {
       setBusy(false);

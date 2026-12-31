@@ -1,3 +1,5 @@
+import { formatDateTime, type TimeZone } from './dateTime';
+
 export type DisplayType =
   | 'objectid'
   | 'date'
@@ -65,6 +67,28 @@ export function valueToClipboardText(val: unknown): string {
   return JSON.stringify(val);
 }
 
+/**
+ * A value's text as shown on screen: `display`, with a date written in
+ * `timeZone`. Only for rendering. `display` itself stays UTC because copies,
+ * filters, suggestions and row keys are built from it.
+ */
+export function shownText(dv: DisplayValue, timeZone: TimeZone): string {
+  if (dv.type !== 'date') return dv.display;
+  const date = new Date(dv.display);
+  return Number.isNaN(date.getTime()) ? dv.display : formatDateTime(date, timeZone);
+}
+
+/**
+ * A BSON date is a 64-bit count of milliseconds, wider than JavaScript's
+ * ±8.64e15. bson reads one past that as an Invalid Date and sends it as "NaN",
+ * so the moment itself is gone here, and `toISOString` would throw in the
+ * middle of a render.
+ */
+function isoOrOutOfRange(ms: number): string {
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? 'Date out of range' : date.toISOString();
+}
+
 export function toDisplayValue(v: unknown): DisplayValue {
   if (v === undefined) {
     return { type: 'undefined', display: 'undefined', raw: v };
@@ -105,9 +129,9 @@ export function toDisplayValue(v: unknown): DisplayValue {
       if (typeof d === 'string') {
         dateStr = d;
       } else if (typeof d === 'number') {
-        dateStr = new Date(d).toISOString();
+        dateStr = isoOrOutOfRange(d);
       } else if (isRecord(d) && typeof d.$numberLong === 'string') {
-        dateStr = new Date(Number(d.$numberLong)).toISOString();
+        dateStr = isoOrOutOfRange(Number(d.$numberLong));
       } else {
         dateStr = String(d);
       }

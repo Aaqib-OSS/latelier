@@ -319,7 +319,8 @@ are refused." The Result bar also states the limit that really applies beside
 the count (`limit 10`) and says nothing when the limit is blank or coerced to
 none (§4.1). The sentence and the numbers live in `queryCaps.ts`, and a unit
 test pins them to the ceilings the main process enforces, so the wording can't
-drift from the behaviour.
+drift from the behaviour. The 30 s is the default: the sentence states the
+Query time limit set in Settings (X01 §4).
 
 ### 4.3 The server caps limit at 1000 invisibly — P2
 
@@ -330,7 +331,7 @@ asks for 5000 gets 1000, with no notice anywhere in the UI.
 (`PAGE_SIZE_OPTIONS`) and `effectivePageLimit` never returns more than the page
 size, so the 1000 clamp can no longer fire from the UI; it stays as a guard on
 the IPC boundary. The ceilings a user *can* hit are the limit as a total
-budget (§4.2), the 30 s query timeout and the 50 MB result cap, and those now
+budget (§4.2), the query time limit (30 s by default) and the 50 MB result cap, and those now
 fail with a message that says what to change: `TIMEOUT` reads "The query was
 stopped after 30 s. Add an index or narrow the filter.", and a result over the
 cap is a `VALIDATION` error reading "The result is larger than 50 MB. Add a
@@ -886,8 +887,8 @@ Shipped: the value editor follows the row's type and operator.
 - A boolean with a comparison operator is a true / false choice. A blank value
   shows as false, and nothing is written until one is picked.
 - A date with a comparison operator keeps its text input and adds a "Pick
-  date" button. It opens a popover holding a date-and-time input in local
-  time and the presets Now, Start of today, 7 days ago, 30 days ago and Start
+  date" button. It opens a popover holding a date-and-time input in
+  the chosen time zone ([X01 §9](./X01-theme-window-state.md)) and the presets Now, Start of today, 7 days ago, 30 days ago and Start
   of this month.
   - The input works to the minute, so an edit made there drops the value's
     seconds and milliseconds.

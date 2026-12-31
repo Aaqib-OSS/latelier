@@ -23,13 +23,15 @@ import {
   isValidEjson,
   parseEjsonDocument,
 } from './ejson.ts';
-import { classifyMongoOpError } from './errors.ts';
+import { countMatches } from './countMatches.ts';
+import { boundEveryBatch } from './cursorBounds.ts';
+import { assertExplainFinished, classifyMongoOpError } from './errors.ts';
 import { SystemError, ValidationError, type AppError } from '../errors.ts';
 import type { MongoPool } from './MongoPool.ts';
 import type { Logger } from '../log.ts';
 import { logRecentWriteFailure, type RecentQueryService } from '../services/RecentQueryService.ts';
-import { ADMIN_LONG_TIMEOUT_MS, PROBE_TIMEOUT_MS, QUERY_TIMEOUT_MS } from './timeouts.ts';
-import { EXACT_BSON } from './undo.ts';
+import { ADMIN_LONG_TIMEOUT_MS, QUERY_TIMEOUT_MS, queryBounds } from './timeouts.ts';
+import { documentToShow, RAW_BSON } from './storedDocument.ts';
 // The main process has no `src/` precedent, but `exportFormat.ts` is a pure
 // module (no React/Mantine — verified: it imports only `bson`, `utils/ejson`
 // and `views/tableColumns`'s types/`getValueAtPath`), and duplicating its CSV
@@ -67,7 +69,8 @@ function jsonArrayElementText(text: string): string {
 /** The ceilings `find` enforces; a constructor input so a test can lower them. */
 export interface QueryLimits {
   maxFindBytes?: number;
-  queryTimeoutMs?: number;
+  /** Asked on every query, so a change in Settings applies to the next one. */
+  queryTimeoutMs?: () => number;
 }
 
 const MIB = 1024 * 1024;
@@ -93,9 +96,8 @@ function parseHint(text: string): Hint {
  * A driver error as an AppError, for the four operations that take a read
  * preference. One no member can serve fails server selection after
  * `serverSelectionTimeoutMS` with the driver's "Server selection timed out",
- * which leaves the cause to guess: it is named instead. Still MONGO_ERROR,
- * as `classifyMongoOpError` has it: TIMEOUT would say the query itself ran
- * too long.
+ * which leaves the cause to guess: it is named instead, as MONGO_ERROR. TIMEOUT
+ * would say the query itself ran too long, and NETWORK that it was not at fault.
  *
  * With no read preference chosen, nothing in the query asked for a server that
  * is missing: the cluster is out of reach, so it is NETWORK, and the results
@@ -104,9 +106,9 @@ function parseHint(text: string): Hint {
 function classifyReadError(err: unknown, readPreference: ReadPreferenceMode | undefined): AppError {
   const classified = classifyMongoOpError(err);
   if ((err as { name?: unknown } | null)?.name !== 'MongoServerSelectionError') return classified;
-  if (readPreference === undefined) return new SystemError('NETWORK', classified.message);
+  if (readPreference === undefined) return classified;
   return new SystemError(
-    classified.code,
+    'MONGO_ERROR',
     `No server can serve the read preference ${readPreference}: server selection timed out. Choose another read preference, or clear it.`,
     { mongoMessage: classified.message },
   );
@@ -126,14 +128,6 @@ function matchOptions(input: FindMatchOptions): {
   };
 }
 
-/** Filter operators `countDocuments` (an aggregation `$match`) refuses. */
-const MATCH_FORBIDDEN = new Set(['$where', '$near', '$nearSphere']);
-
-function usesMatchForbidden(node: unknown): boolean {
-  if (node === null || typeof node !== 'object') return false;
-  return Object.entries(node).some(([k, v]) => MATCH_FORBIDDEN.has(k) || usesMatchForbidden(v));
-}
-
 export class QueryService {
   private pool: MongoPool;
   private recent: RecentQueryService;
@@ -141,7 +135,7 @@ export class QueryService {
   private exportCap: number;
   private log: Logger | undefined;
   private maxFindBytes: number;
-  private queryTimeoutMs: number;
+  private queryTimeoutMs: () => number;
 
   constructor(
     pool: MongoPool,
@@ -151,7 +145,7 @@ export class QueryService {
     limits: QueryLimits = {},
   ) {
     this.maxFindBytes = limits.maxFindBytes ?? DEFAULT_MAX_EJSON_BYTES;
-    this.queryTimeoutMs = limits.queryTimeoutMs ?? QUERY_TIMEOUT_MS;
+    this.queryTimeoutMs = limits.queryTimeoutMs ?? (() => QUERY_TIMEOUT_MS);
     this.pool = pool;
     this.recent = recent;
     this.exportCap = exportCap;
@@ -177,7 +171,8 @@ export class QueryService {
     const options = matchOptions(input);
     const limit = Math.min(input.limit, 1000);
     // A user value can only lower the cap, never raise it.
-    const maxTimeMS = Math.min(input.maxTimeMS ?? this.queryTimeoutMs, this.queryTimeoutMs);
+    const cap = this.queryTimeoutMs();
+    const maxTimeMS = Math.min(input.maxTimeMS ?? cap, cap);
 
     const ctrl = new AbortController();
     if (input.cancelToken) this.active.set(input.cancelToken, ctrl);
@@ -187,22 +182,26 @@ export class QueryService {
     const t0 = Date.now();
 
     try {
-      const docs = await coll
-        // Exact, because the Document Editor saves what this returns: a Long
-        // or a whole Double promoted to a JS number would read as an Int32, and
-        // writing an array back whole would store its untouched numbers as one.
-        .find(filter, {
-          ...EXACT_BSON,
-          ...options,
-          sort,
-          projection,
-          limit,
-          skip: input.skip,
-          signal: ctrl.signal,
-          maxTimeMS,
-        })
-        .toArray();
+      const bounds = queryBounds(maxTimeMS, db.client.options.socketTimeoutMS);
+      // Exact, because the Document Editor saves what this returns: a Long
+      // or a whole Double promoted to a JS number would read as an Int32, and
+      // writing an array back whole would store its untouched numbers as one.
+      const cursor = coll.find(filter, {
+        ...RAW_BSON,
+        ...options,
+        sort,
+        projection,
+        // One document past the page tells a full last page from a cut one.
+        limit: limit + 1,
+        skip: input.skip,
+        signal: ctrl.signal,
+        ...bounds,
+        // One round trip, unless the page passes the server's 16 MB reply size.
+        batchSize: limit + 1,
+      });
+      const found = await boundEveryBatch(cursor, bounds).toArray();
       const durationMs = Date.now() - t0;
+      const docs = found.slice(0, limit).map(documentToShow);
       const documentsJson = ejsonEncodeArrayJson(docs, {
         relaxed: input.ejsonRelaxed ?? false,
         maxBytes: this.maxFindBytes,
@@ -213,10 +212,14 @@ export class QueryService {
       void this.recent
         .recordFind(input, durationMs, docs.length)
         .catch((e: unknown) => logRecentWriteFailure(this.log, e));
-      return { documentsJson, durationMs, hasMore: docs.length === limit };
+      return { documentsJson, durationMs, hasMore: found.length > limit };
     } catch (err) {
       const durationMs = Date.now() - t0;
-      const classified = this.explainFindCap(classifyReadError(err, input.readPreference), maxTimeMS);
+      // The driver reports a cancel as a bare abort, which would classify as a
+      // server error.
+      const classified = ctrl.signal.aborted
+        ? new SystemError('TIMEOUT', 'The query was cancelled.')
+        : this.explainFindCap(classifyReadError(err, input.readPreference), maxTimeMS);
       void this.recent
         .recordFind(input, durationMs, 0, classified.code)
         .catch((e: unknown) => logRecentWriteFailure(this.log, e));
@@ -255,26 +258,7 @@ export class QueryService {
     const options = matchOptions(input);
     const db = await this.pool.readDb(input.connectionId, input.dbName);
     try {
-      if (usesMatchForbidden(filter)) {
-        // The legacy `count` command runs a find-style match, so it takes
-        // $where/$near/$nearSphere, which countDocuments' $match rejects.
-        const { collation, hint, readPreference } = options;
-        const res = await db.command(
-          {
-            count: input.collection,
-            query: filter,
-            maxTimeMS: PROBE_TIMEOUT_MS,
-            ...(collation ? { collation } : {}),
-            ...(hint ? { hint } : {}),
-          },
-          readPreference ? { readPreference } : undefined,
-        );
-        return { count: res.n as number };
-      }
-      const count = await db
-        .collection(input.collection)
-        .countDocuments(filter, { ...options, maxTimeMS: PROBE_TIMEOUT_MS });
-      return { count };
+      return { count: await countMatches(db, input.collection, filter, options) };
     } catch (err) {
       throw classifyReadError(err, input.readPreference);
     }
@@ -294,9 +278,14 @@ export class QueryService {
       const doc = await db
         .collection(input.collection)
         // Exact like `find`: the editor compares this with the row it opened.
-        .findOne(filter, { ...EXACT_BSON, projection, sort, maxTimeMS: QUERY_TIMEOUT_MS });
+        .findOne(filter, {
+          ...RAW_BSON,
+          projection,
+          sort,
+          ...queryBounds(QUERY_TIMEOUT_MS, db.client.options.socketTimeoutMS),
+        });
       return {
-        document: doc ? ejsonEncode(doc, false) : null,
+        document: doc ? ejsonEncode(documentToShow(doc), false) : null,
         durationMs: Date.now() - t0,
       };
     } catch (err) {
@@ -315,12 +304,15 @@ export class QueryService {
       : undefined;
     const options = matchOptions(input);
     const db = await this.pool.readDb(input.connectionId, input.dbName);
-    const cursor = db
-      .collection(input.collection)
-      .find(filter, { ...options, sort, projection, maxTimeMS: QUERY_TIMEOUT_MS });
+    const bounds = queryBounds(this.queryTimeoutMs(), db.client.options.socketTimeoutMS);
+    const cursor = db.collection(input.collection).find(filter, { ...options, sort, projection, ...bounds });
     try {
-      const plan = await cursor.explain(input.verbosity);
-      return { plan, verbosity: input.verbosity };
+      // On the explain itself: inside the explained find, the server ignores it.
+      const plan = await cursor.explain({ verbosity: input.verbosity, maxTimeMS: bounds.maxTimeMS });
+      assertExplainFinished(plan);
+      // Encoded, because the plan quotes the filter: a BSON value crosses IPC
+      // stripped of its class.
+      return { plan: ejsonEncode(plan, false), verbosity: input.verbosity };
     } catch (err) {
       throw classifyReadError(err, input.readPreference);
     } finally {
@@ -374,15 +366,17 @@ export class QueryService {
 
     const db = await this.pool.readDb(input.connectionId, input.dbName);
     const coll = db.collection(input.collection);
+    const bounds = queryBounds(ADMIN_LONG_TIMEOUT_MS, db.client.options.socketTimeoutMS);
     const cursor = coll.find(filter, {
-      ...EXACT_BSON,
+      ...RAW_BSON,
       ...options,
       sort,
       projection,
       limit: cursorLimit,
       ...(input.skip ? { skip: input.skip } : {}),
-      maxTimeMS: ADMIN_LONG_TIMEOUT_MS,
+      ...bounds,
     });
+    boundEveryBatch(cursor, bounds);
 
     // Disk failures (`fs.open`/`write`) are not Mongo driver errors, so they
     // must not be relabelled `MONGO_ERROR` by `classifyMongoOpError` below.
@@ -427,7 +421,7 @@ export class QueryService {
           truncated = true;
           break;
         }
-        const wire = ejsonEncode(doc, false);
+        const wire = ejsonEncode(documentToShow(doc), false);
         if (input.format === 'csv') {
           await write(csvRowLine(wire, columns!) + '\n');
         } else if (input.format === 'jsonl') {

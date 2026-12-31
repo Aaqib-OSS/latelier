@@ -5,9 +5,13 @@ import {
   buildScalarWire,
   coerceArrayElementWire,
   parseJsonArrayLenient,
+  printFilter,
+  rawPair,
   type CondNode,
   type FilterNode,
+  type RawNode,
 } from './filterTree';
+import { literalEquals, operatorNames } from './literalField';
 import { isRawProjection } from './projection';
 import { ownGet, ownSet } from '../../utils/ownProperty';
 import { repairToCanonicalEjson } from '../../utils/shellSyntax';
@@ -147,13 +151,6 @@ export const READ_PREFERENCE_MODES: readonly ReadPreferenceMode[] = [
   'secondaryPreferred',
   'nearest',
 ];
-
-/**
- * The find's own server-side cap, `QUERY_TIMEOUT_MS` in
- * `electron/mongo/timeouts.ts` (the renderer cannot import it). A larger
- * maxTimeMS is clamped to it there: a user value can only lower the cap.
- */
-export const MAX_TIME_MS_CAP = 30_000;
 
 function isReadPreference(raw: string | undefined): raw is ReadPreferenceMode {
   return (READ_PREFERENCE_MODES as readonly (string | undefined)[]).includes(raw);
@@ -296,11 +293,14 @@ export function optionsProblem(state: BuilderState): string | null {
   return Object.values(findOptionProblems(state))[0] ?? null;
 }
 
-/** A runnable maxTimeMS over the cap still runs, at the cap: say so rather than clamp silently. */
-export function maxTimeMSWarning(raw: string | undefined): string | null {
+/**
+ * A runnable maxTimeMS over the cap (Query time limit in Settings) still runs,
+ * at the cap, where main clamps it: say so rather than clamp silently.
+ */
+export function maxTimeMSWarning(raw: string | undefined, capMs: number): string | null {
   const n = parseMaxTimeMS(raw);
-  if (n === undefined || n <= MAX_TIME_MS_CAP) return null;
-  return `Running with maxTimeMS ${MAX_TIME_MS_CAP}, the most a query may run.`;
+  if (n === undefined || n <= capMs) return null;
+  return `Running with maxTimeMS ${capMs}, the most a query may run.`;
 }
 
 /** Shared by the Run button and useQueryRunner so sort-validity can't drift between them. */
@@ -507,6 +507,32 @@ export const DRAGGED_FIELD_MIME = 'application/x-atelier-field';
 export interface DraggedField {
   field: string;
   value: unknown;
+  /** The field's names from the document root, set only when one holds a dot, which `field` would read as nesting. */
+  segments?: string[];
+}
+
+/**
+ * Whether the row built for `value` says it exactly. An object, binary or regex
+ * falls back to its JSON as text, a different value that matches nothing; `""`,
+ * NaN and a number JSON cannot hold print as a problem instead of a clause.
+ */
+function rowHolds(row: CondNode, value: unknown): boolean {
+  if (row.valType === 'string' && typeof value !== 'string') return false;
+  // A date the row refuses has no exact form to send either: its problem is the answer.
+  return row.valType === 'date' || printFilter({ kind: 'group', logic: '$and', children: [row] }).ok;
+}
+
+/**
+ * The filter node for a dragged or menu-added field: a cond, or a raw clause
+ * for a value or a blank name a row cannot hold (W13 §2b) and for a
+ * name holding a dot or starting with `$` (§6b).
+ */
+export function nodeFromDragged(dragged: DraggedField): CondNode | RawNode {
+  const names = dragged.segments ?? operatorNames(dragged.field);
+  if (names) return literalEquals(names, dragged.value);
+  const row = condFromDragged(dragged);
+  const named = dragged.field.trim() !== '';
+  return named && rowHolds(row, dragged.value) ? row : rawPair(dragged.field, { $eq: dragged.value });
 }
 
 /** Builds a `$eq` CondNode from a dragged field/value, inferring ValType from the value's shape. */
@@ -657,6 +683,20 @@ export function mergeOrReplaceDragged(target: FilterNode, dragged: DraggedField)
     valType: 'array',
     value: JSON.stringify(nextArray),
   };
+}
+
+/**
+ * What a drop on an existing row leaves there. A clause no row can hold always
+ * replaces: a row on `a.b` means `a` → `b`, and a list has no chip for an
+ * object, so there is nothing to merge into. A list does take `""`, but not
+ * for a blank name: the row it matches is one still being filled in.
+ */
+export function dropOnRow(target: FilterNode, dragged: DraggedField): CondNode | RawNode {
+  const fresh = nodeFromDragged(dragged);
+  const named = dragged.field.trim() !== '';
+  if (fresh.kind === 'raw' && (dragged.segments || dragged.value !== '' || !named)) return fresh;
+  const merged = mergeOrReplaceDragged(target, dragged);
+  return merged.valType === 'array' ? merged : fresh;
 }
 
 export function emptyBuilder(): BuilderState {

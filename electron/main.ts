@@ -19,7 +19,8 @@ import os from 'node:os';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import path from 'node:path';
 import type { Database } from 'better-sqlite3';
-import { openDatabase, closeDatabase, truncateWal, adoptLegacyDatabase, resetDatabaseInPlace, DB_FILENAME } from './db/sqlite.ts';
+import { openFailureText } from './db/migrationSafety.ts';
+import { openDatabase, closeDatabase, truncateWal, adoptLegacyDatabase, resetDatabaseInPlace, removeMigrationCopies, DB_FILENAME } from './db/sqlite.ts';
 import { AppStateRepo } from './db/repositories/AppStateRepo.ts';
 import { AppStateService } from './services/AppStateService.ts';
 import { SecretsVault, type SafeStorageLike } from './secrets/SecretsVault.ts';
@@ -56,7 +57,12 @@ import { registerUpdatesChannels } from './ipc/handlers/updates.ts';
 import { UpdateService, shouldCheckForUpdates } from './services/UpdateService.ts';
 import { loadUpdater } from './updater/loadUpdater.ts';
 import { registerSecretsChannels } from './ipc/handlers/secrets.ts';
-import { NOTIFY_OUTSIDE_WINDOW_KEY, PLAINTEXT_FALLBACK_KEY } from './ipc/prefKeys.ts';
+import {
+  NOTIFY_OUTSIDE_WINDOW_KEY,
+  PLAINTEXT_FALLBACK_KEY,
+  QUERY_TIME_LIMIT_KEY,
+  queryTimeLimitMs,
+} from './ipc/prefKeys.ts';
 import { registerTabsChannels } from './ipc/handlers/tabs.ts';
 import { registerQueryChannels } from './ipc/handlers/query.ts';
 import { registerDocChannels } from './ipc/handlers/doc.ts';
@@ -137,8 +143,7 @@ import {
   type RunningWork,
   type UnsavedWorkStore,
 } from './quitGuard.ts';
-import { PrivateModeError } from './utils/privateFs.ts';
-import { createRouter } from './ipc/router.ts';
+import { createRouter, type AppRouter } from './ipc/router.ts';
 import { senderCheck } from './ipc/senderGuard.ts';
 import { makeAppLocationCheck } from './security/appLocation.ts';
 import { installPermissionHandlers } from './security/permissions.ts';
@@ -229,6 +234,7 @@ let scriptSvc: ScriptService | null = null;
 let aggSvc: AggregationService | null = null;
 let importSvc: ImportService | null = null;
 let log: Logger | null = null;
+let ipcRouter: AppRouter | null = null;
 let connExportSvc: ConnectionExportService | null = null;
 let importWizardSvc: ImportWizardService | null = null;
 let tabsSvc: WorkspaceStateService | null = null;
@@ -642,6 +648,12 @@ function beginShutdown(): void {
       ['dispose shells', () => mshellSvc?.disposeAll()],
       ['cancel scripts', () => scriptSvc?.cancelAll()],
       ['disconnect pool', () => pool?.disconnectAll()],
+      // The writes the disconnect just cut off answer in a moment, and may have
+      // landed. Bounded: the quit does not wait for one that never answers.
+      [
+        'record last writes',
+        () => Promise.race([ipcRouter?.auditedCallsSettled(), new Promise<void>((r) => setTimeout(r, 1_000))]),
+      ],
       [
         'close db',
         () => {
@@ -803,24 +815,22 @@ app.whenReady().then(() => {
   }
 
   // 1. DB + migrations
+  let migrated = false;
   try {
     dbFilename = adoptLegacyDatabase(userDataDir, log);
-    db = openDatabase({ userDataDir, filename: dbFilename, log });
+    db = openDatabase({
+      userDataDir,
+      filename: dbFilename,
+      log,
+      appVersion: app.getVersion(),
+      onMigrated: () => {
+        migrated = true;
+      },
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     log.error('boot', 'db open failed', { message });
-    dialog.showErrorBox(
-      "L'Atelier failed to start",
-      // Moving the DB aside does not fix a permissions problem on a healthy one.
-      // Move, not delete: this path also catches errors on a healthy database
-      // (a migration that rolled back, a lock held past busy_timeout), which a
-      // later start or release can open again. The side files are named too: a
-      // `-wal` left behind on its own is replayed onto the fresh, empty database
-      // created in its place.
-      err instanceof PrivateModeError
-        ? `Could not open the database.\n\n${message}`
-        : `Could not open the database.\n\n${message}\n\nIf this keeps happening, quit L'Atelier and move these files together to a safe place, then start it again with a new, empty database. Keep the moved files: they hold your connections.\n${['', '-wal', '-shm'].map((s) => `${userDataDir}/${dbFilename}${s}`).join('\n')}`,
-    );
+    dialog.showErrorBox("L'Atelier failed to start", openFailureText(err, userDataDir, dbFilename));
     app.exit(1);
     return;
   }
@@ -1063,6 +1073,7 @@ app.whenReady().then(() => {
     log,
     auditSvc,
   );
+  ipcRouter = router;
   const savedRepo = new SavedQueryRepo(db, cipher, log);
   const savedSvc = new SavedQueryService(savedRepo);
   // Workspace tabs; opening a saved pipeline reads its stored stages.
@@ -1074,9 +1085,11 @@ app.whenReady().then(() => {
   const recentSvc = new RecentQueryService(recentRepo, log);
   const recentFieldValueRepo = new RecentFieldValueRepo(db, cipher, log);
   const recentFieldValueSvc = new RecentFieldValueService(recentFieldValueRepo);
-  const querySvc = new QueryService(pool, recentSvc, DEFAULT_EXPORT_CAP, log);
+  const prefs = appState;
+  const queryTimeoutMs = () => queryTimeLimitMs(prefs.get(QUERY_TIME_LIMIT_KEY));
+  const querySvc = new QueryService(pool, recentSvc, DEFAULT_EXPORT_CAP, log, { queryTimeoutMs });
   docSvc = new DocumentService(pool, { log });
-  aggSvc = new AggregationService(pool, recentSvc, log);
+  aggSvc = new AggregationService(pool, recentSvc, log, queryTimeoutMs);
   const metaSvc = new MetaService(pool, log);
   const indexSvc = new IndexService(pool);
   const collectionAdminSvc = new CollectionAdminService(pool);
@@ -1257,4 +1270,7 @@ app.whenReady().then(() => {
   registerDevResetShortcut();
 
   log.info('boot', 'ready');
+  // Only now, and not on the boot that migrated: the copies are the way back
+  // until the migrated data has carried a whole boot.
+  if (!migrated) removeMigrationCopies(db, userDataDir, log);
 }).catch((err: unknown) => reportFatalAndExit('Boot failed', err));

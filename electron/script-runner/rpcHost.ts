@@ -31,13 +31,13 @@ import {
  * whatever it wants to the parent port. So a frame never selects *what* runs,
  * only *which of a fixed list of things* runs:
  *  - `target` picks one of four objects, each built here with `makeDbProxy`
- *    over main's own client and a live read-only check, never reached by name;
+ *    over the run's client and a live read-only check, never reached by name;
  *  - `method` must be a member of that object's allowlist (`rpcSurface.ts`);
  *  - a cursor is found in this run's own table by an id main minted.
  * There is no generic "call property X" path, so the driver's internals (a
  * cursor's `cursorClient`, a collection's `s` bag) are not addressable at all.
  *
- * Nothing here holds a credential either: the client comes from the pool, and
+ * Nothing here holds a credential either: the client is built by the pool, and
  * a result only leaves as EJSON after a check that it is plain data.
  */
 
@@ -49,11 +49,20 @@ import {
  */
 const MAX_OPEN_CURSORS = 256;
 
+/**
+ * How long closing a cursor waits for its first read to answer. Until then the
+ * driver has no server cursor id: a close sends no killCursors, and the cursor
+ * the server is opening stays there until it times out on its own, ten minutes
+ * by default. Bounded because, when the run is ending, what stops a slow read
+ * is the run's abort, and that comes only once every cursor is closed.
+ */
+const FIRST_READ_GRACE_MS = 500;
+
 type Callable = (...args: unknown[]) => unknown;
 type Bag = Record<string, unknown>;
 
 export interface RpcHostOpts {
-  /** Main's own client for the run's connection. */
+  /** The run's own client, held in main. */
   client: MongoClient;
   /** Read fresh on every call: a flip mid-run must refuse the next write. */
   isReadOnly: () => boolean;
@@ -79,6 +88,10 @@ export function createRpcHost(opts: RpcHostOpts): RpcHost {
    * the cursor table.
    */
   const exhausted = new Set<string>();
+  /** Settles once every read sent before the cursor had a server id has answered. Never rejects. */
+  const firstReads = new WeakMap<Bag, Promise<unknown>>();
+  /** Closes under way, an evicted cursor's included: the run's end waits for them all. */
+  const closing = new Set<Promise<void>>();
   let closed = false;
   let inFlight = 0;
 
@@ -90,12 +103,34 @@ export function createRpcHost(opts: RpcHostOpts): RpcHost {
       isReadOnly: opts.isReadOnly,
     }) as Bag;
 
+  /**
+   * Wait until the driver can close `cursor` on the server. This has to come
+   * before the close, not after: closing ends the cursor's session, and the
+   * driver then sends no killCursors even once the id arrives.
+   */
+  async function awaitFirstRead(cursor: Bag): Promise<void> {
+    const reads = firstReads.get(cursor);
+    if (reads === undefined || cursor.id !== undefined) return;
+    let timer: NodeJS.Timeout | undefined;
+    const grace = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, FIRST_READ_GRACE_MS);
+    });
+    await Promise.race([reads, grace]);
+    clearTimeout(timer);
+  }
+
   async function closeCursor(cursor: Bag): Promise<void> {
-    try {
-      await member(cursor, 'close')();
-    } catch (err) {
-      opts.onCloseError?.(err);
-    }
+    const done = (async () => {
+      try {
+        await awaitFirstRead(cursor);
+        await member(cursor, 'close')();
+      } catch (err) {
+        opts.onCloseError?.(err);
+      }
+    })();
+    closing.add(done);
+    await done;
+    closing.delete(done);
   }
 
   async function keepCursor(cursor: unknown): Promise<string> {
@@ -164,8 +199,14 @@ export function createRpcHost(opts: RpcHostOpts): RpcHost {
           throw new ValidationError('rpc: unknown cursor');
         }
         const args = parseArgs(frame.argsEjson);
+        if (method === 'close') await awaitFirstRead(cursor);
         const out = member(cursor, method)(...args);
         if (shaping) return ok(id, undefined);
+        if (method !== 'close' && cursor.id === undefined) {
+          // Settles to nothing, so the chain does not hold on to earlier results.
+          const reads = Promise.allSettled([firstReads.get(cursor), out]).then(() => undefined);
+          firstReads.set(cursor, reads);
+        }
         const value = await out;
         // Finished cursors give their slot back: toArray exhausts one, close
         // ends one, and a read that finds nothing left means the same. The
@@ -210,7 +251,8 @@ export function createRpcHost(opts: RpcHostOpts): RpcHost {
       closed = true;
       const open = [...cursors.values()];
       cursors.clear();
-      await Promise.all(open.map(closeCursor));
+      for (const cursor of open) void closeCursor(cursor);
+      await Promise.all(closing);
     },
   };
 }

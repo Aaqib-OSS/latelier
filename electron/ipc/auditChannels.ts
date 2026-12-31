@@ -152,6 +152,12 @@ const AUDITED_CHANNELS: Readonly<Record<string, ChannelSpec>> = {
   },
 };
 
+/** Whether a call on `channel` leaves a row once it settles. */
+const isAudited = (channel: string): boolean => Object.hasOwn(AUDITED_CHANNELS, channel);
+
+/** Whether a call on `channel` writes to the Audit log once it settles: an Undo marks the entry it reversed. */
+export const writesAuditLog = (channel: string): boolean => isAudited(channel) || channel === IPC_CHANNELS.auditUndo;
+
 /**
  * The row an invocation of `channel` should leave, or null when the channel is
  * not audited. `input` is the validated payload; `envelope` is exactly what
@@ -162,7 +168,7 @@ export function auditRecordFor(
   input: unknown,
   envelope: Envelope<unknown>,
 ): AuditRecord | null {
-  if (!Object.hasOwn(AUDITED_CHANNELS, channel)) return null;
+  if (!isAudited(channel)) return null;
   const spec = AUDITED_CHANNELS[channel]!;
   const fields = input as Fields;
   const target = {
