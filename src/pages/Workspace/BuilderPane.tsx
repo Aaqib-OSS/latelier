@@ -13,13 +13,18 @@ import { filledFills } from '../../theme/mantineTheme';
 import { themeVars } from '../../theme/themeVars';
 import { I } from '../../icons';
 import { notify } from '../../theme/notifications';
+import { getErrorMessage } from '../../api/atelier';
+import { loadBuilderPrefs, operatorPicks, recordOperatorPick, useBuilderPrefs } from '../../state/builderPrefs';
+import { rankByPicks } from '../../features/fieldSuggestions/operatorGroups';
 import {
   emptyBuilder,
   DRAGGED_FIELD_MIME,
+  DRAGGED_FIELDS_MIME,
+  parseDragged,
   dropOnRow,
   nodeFromDragged,
   valTypeFromDisplayType,
-  type DraggedField,
+  type DraggedField, opAppliesTo,
 } from './builder';
 import {
   isCompilableOp,
@@ -31,6 +36,8 @@ import {
   moveAt,
   wrapInGroup,
   groupWithAt,
+  replaceWithAnyOf,
+  insertAnyOf,
   pairLogic,
   unwrapGroup,
   toRawNode,
@@ -52,7 +59,7 @@ import { useSuggestions } from '../../features/fieldSuggestions/useSuggestions';
 import { SuggestionPopover } from '../../features/fieldSuggestions/SuggestionPopover';
 import { DEFAULT_FIELD_SOURCES, fieldOperatorSource } from '../../features/fieldSuggestions/sources';
 import { operatorDisplay, resolveOperatorSymbol } from '../../features/fieldSuggestions/operators';
-import type { SuggestionContext } from '../../features/fieldSuggestions/types';
+import type { FieldSource, OperatorSuggestion, SuggestionContext } from '../../features/fieldSuggestions/types';
 import type {
   BuilderState,
   CollectionTabState,
@@ -67,7 +74,6 @@ import { liveValidity } from '../../utils/shellSyntax';
 import { useLiveMatchCount } from './useLiveMatchCount';
 import { CondValueEditor, type ValueNotice } from './CondValueEditor';
 import {
-  KIND_CHANGE_OPTIONS,
   convertedNoticeText,
   kindSwitchPatch,
   operatorSwitch,
@@ -101,6 +107,10 @@ interface BuilderPaneProps {
   onLoaded: () => void;
 }
 
+
+/** The operator list, most picked first within each class (W04 §11). */
+const rankedOperatorSource: FieldSource = (ctx) =>
+  rankByPicks(fieldOperatorSource(ctx) as OperatorSuggestion[], operatorPicks());
 
 const EMPTY_ROOT: GroupNode = { kind: 'group', logic: '$and', children: [] };
 
@@ -478,7 +488,13 @@ function rowsSummary(root: GroupNode): string {
 }
 
 interface TreeEditProps {
-  root: GroupNode;
+  /**
+   * The tree as last committed, for an edit to start from. A getter, not the
+   * tree: every edit makes a new root, and a row that took it as a prop would
+   * render for a keystroke in any other row (#310). Call it from an event, never
+   * while rendering.
+   */
+  getRoot: () => GroupNode;
   /**
    * Commits a new tree. Edits that pass the same `key` back to back are one
    * undo step (typing in one box); structural edits pass none.
@@ -508,10 +524,21 @@ interface TreeEditProps {
   excludedNoteId?: string;
 }
 
-/** Where the row sits among its siblings — drives the move items' ends. */
-interface RowMoveProps {
+/** Where the row sits: among its siblings, which drives the move items' ends, and in what kind of group. */
+interface RowPlaceProps {
+  /** The group around the row, which decides what "group with this" makes. */
+  parentLogic: GroupNode['logic'];
   canMoveUp: boolean;
   canMoveDown: boolean;
+}
+
+/**
+ * A row's path is a new array each time its group renders, so it is compared
+ * by value; everything else a row takes is stable until it really changes.
+ */
+function sameRowProps<P extends { path: NodePath }>(prev: P, next: P): boolean {
+  const keys = new Set([...Object.keys(prev), ...Object.keys(next)]) as Set<keyof P>;
+  return [...keys].every((k) => (k === 'path' ? pathsEqual(prev.path, next.path) : Object.is(prev[k], next[k])));
 }
 
 /**
@@ -531,27 +558,14 @@ interface RowMoveProps {
  * With one shared value, this row's own `onDragOver` claiming it is what
  * un-highlights the group; nothing else has to know.
  */
-/**
- * The dropped field, or `null` for a payload no drop target should act on:
- * one that is missing, not JSON, or not a field with a value. `null` and bare
- * scalars parse too; the field check refuses them. An empty name is a real one. A dragged field
- * can legitimately hold `undefined` (BSON's Undefined type) — `DocFieldTree`'s
- * drag source guards against starting such a drag at all, but this is
- * defense in depth for any other payload source, since `condFromDragged`
- * crashes downstream on one.
- */
-function readDragged(e: React.DragEvent): DraggedField | null {
-  const raw = e.dataTransfer.getData(DRAGGED_FIELD_MIME);
-  if (!raw) return null;
-  let dragged: DraggedField | null;
-  try {
-    dragged = JSON.parse(raw) as DraggedField;
-  } catch {
-    return null;
-  }
-  if (typeof dragged?.field !== 'string' || dragged.value === undefined) return null;
-  return dragged;
+/** Whether a drag carries fields: one, or several selected together in a field tree. */
+function carriesFields(e: React.DragEvent): boolean {
+  const { types } = e.dataTransfer;
+  return types.includes(DRAGGED_FIELD_MIME) || types.includes(DRAGGED_FIELDS_MIME);
 }
+
+const readDragged = (e: React.DragEvent): DraggedField[] =>
+  parseDragged((mime) => e.dataTransfer.getData(mime));
 
 interface DropTarget {
   onDragOver: (e: React.DragEvent) => void;
@@ -573,7 +587,8 @@ interface GroupWithTarget extends DropTarget {
 function useRowDropHandlers(
   node: CondNode | RawNode,
   path: NodePath,
-  root: GroupNode,
+  getRoot: () => GroupNode,
+  parentLogic: GroupNode['logic'],
   applyEdit: (next: GroupNode) => void,
   readOnly: boolean,
   activeDropPath: string | null,
@@ -583,7 +598,7 @@ function useRowDropHandlers(
   // Its own key, so the row and its strip never light up together.
   const groupKey = `${key}+group`;
   const canAcceptDrop = (e: React.DragEvent): boolean =>
-    !readOnly && e.dataTransfer.types.includes(DRAGGED_FIELD_MIME);
+    !readOnly && carriesFields(e);
   const claim = (e: React.DragEvent): boolean => {
     if (!canAcceptDrop(e)) return false;
     e.preventDefault();
@@ -595,19 +610,18 @@ function useRowDropHandlers(
     e.dataTransfer.dropEffect = 'copy';
     if (activeDropPath !== claimKey) setActiveDropPath(claimKey);
   };
-  const parent = nodeAt(root, path.slice(0, -1));
   return {
     isActive: activeDropPath === key,
     groupWith: {
       visible: activeDropPath === key || activeDropPath === groupKey,
       isActive: activeDropPath === groupKey,
-      logic: pairLogic(parent?.kind === 'group' ? parent.logic : '$and'),
+      logic: pairLogic(parentLogic),
       onDragOver: over(groupKey),
       onDrop: (e) => {
         if (!claim(e)) return;
         setActiveDropPath(null);
         const dragged = readDragged(e);
-        if (dragged) applyEdit(groupWithAt(root, path, nodeFromDragged(dragged)));
+        if (dragged.length > 0) applyEdit(groupWithAt(getRoot(), path, ...dragged.map(nodeFromDragged)));
       },
     },
     onDragOver: over(key),
@@ -615,7 +629,14 @@ function useRowDropHandlers(
       if (!claim(e)) return;
       setActiveDropPath(null);
       const dragged = readDragged(e);
-      if (!dragged) return;
+      if (dragged.length === 0) return;
+      const root = getRoot();
+      // Several fields have no one row to merge into: their OR group takes the
+      // row's place, as a different field's condition does.
+      const dropped = (): GroupNode =>
+        dragged.length === 1
+          ? updateAt(root, path, sameRow(node, carryDisabled(node, dropOnRow(node, dragged[0]))))
+          : replaceWithAnyOf(root, path, dragged.map(nodeFromDragged));
       // A raw row can hold a hand-typed clause a dropped field would
       // silently overwrite (`mergeOrReplaceDragged` only merges onto an
       // existing `cond`, so a `raw` target always falls to replace). An
@@ -626,14 +647,14 @@ function useRowDropHandlers(
       if (node.kind === 'raw' && node.json.trim()) {
         void confirmDestructive({
           title: 'Replace this raw clause?',
-          body: 'Dropping a field here replaces this hand-typed clause with a new condition. Undo puts it back.',
+          body: `Dropping here replaces this hand-typed clause with ${dragged.length === 1 ? 'a new condition' : 'a new OR group'}. Undo puts it back.`,
           confirmLabel: 'Replace',
         }).then((proceed) => {
-          if (proceed) applyEdit(updateAt(root, path, sameRow(node, carryDisabled(node, dropOnRow(node, dragged)))));
+          if (proceed) applyEdit(dropped());
         });
         return;
       }
-      applyEdit(updateAt(root, path, sameRow(node, carryDisabled(node, dropOnRow(node, dragged)))));
+      applyEdit(dropped());
     },
   };
 }
@@ -709,6 +730,8 @@ const FilterUndoContext = React.createContext<() => void>(() => {
  */
 interface RowNotice {
   root: GroupNode;
+  /** `rowIdentity` of the row it is about. */
+  row: number;
   kind: 'undo' | 'hint';
   text: string;
   /** `undo` steps the tree back; a type applies that type to the value. */
@@ -736,10 +759,11 @@ function WideProvider({ children }: { children: React.ReactNode }) {
   );
 }
 
-function CondRow({
+const CondRow = React.memo(function CondRow({
   node,
   path,
-  root,
+  getRoot,
+  parentLogic,
   applyEdit,
   problem,
   readOnly,
@@ -749,11 +773,16 @@ function CondRow({
   canMoveUp,
   canMoveDown,
   excludedNoteId,
-}: TreeEditProps & RowMoveProps & {
+  notice,
+  setNotice,
+}: TreeEditProps & RowPlaceProps & {
   node: CondNode;
   path: NodePath;
   problem: string | undefined;
   suggestionContext: SuggestionContext | null;
+  /** This row's notice, while the tree is still the one it speaks of. */
+  notice: RowNotice | null;
+  setNotice: (notice: RowNotice) => void;
 }) {
   const T = themeVars;
   const fieldInputRef = React.useRef<HTMLInputElement>(null);
@@ -795,16 +824,15 @@ function CondRow({
   const { items: opSuggestionItems } = useSuggestions(
     opPopoverOpen ? opSuggestionCtx : null,
     opToken,
-    { fieldSources: [fieldOperatorSource] },
+    { fieldSources: [rankedOperatorSource] },
   );
 
   const patch = (p: Partial<CondNode>, key?: string) =>
-    applyEdit(updateAt(root, path, sameRow(node, { ...node, ...p })), key);
+    applyEdit(updateAt(getRoot(), path, sameRow(node, { ...node, ...p })), key);
   const undoFilter = React.useContext(FilterUndoContext);
-  const [notice, setNotice] = React.useState<RowNotice | null>(null);
+  const { autoConvert } = useBuilderPrefs();
   // Counts the times the field gave this row its type; the chip flashes on each.
   const [typeFlash, setTypeFlash] = React.useState(0);
-  const visibleNotice = notice !== null && notice.root === root ? notice : null;
   /** `base` with `p` applied, as the same row. */
   const rowWith = (from: GroupNode, base: CondNode, p: Partial<CondNode>) =>
     updateAt(from, path, sameRow(node, { ...base, ...p }));
@@ -816,7 +844,7 @@ function CondRow({
     const switched = operatorSwitch(node, op);
     // Leaving `$regex` drops its option letters (they mean nothing to any other operator), with Undo.
     const droppedOptions = node.op === '$regex' && op !== '$regex' && node.options ? node.options : null;
-    const final = rowWith(root, node, {
+    const final = rowWith(getRoot(), node, {
       op,
       ...(switched ? { value: switched.value, ...(switched.valType ? { valType: switched.valType } : {}) } : {}),
       ...(droppedOptions ? { options: undefined } : {}),
@@ -825,19 +853,20 @@ function CondRow({
     if (droppedOptions) {
       setNotice({
         root: final,
+        row: rowIdentity(node),
         kind: 'undo',
         text: `Pattern options ${[...droppedOptions].join(', ')} ${droppedOptions.length === 1 ? 'was' : 'were'} removed`,
         action: 'undo',
       });
     } else if (switched && switched.removed.length > 0) {
-      setNotice({ root: final, kind: 'undo', text: removedNoticeText(switched.removed), action: 'undo' });
+      setNotice({ root: final, row: rowIdentity(node), kind: 'undo', text: removedNoticeText(switched.removed), action: 'undo' });
     }
   };
   // Keystrokes in one text box of this row are one undo step, not one each:
   // the box's name becomes a key unique to this row.
   const patchBox = (p: Partial<CondNode>, box?: string) =>
     patch(p, box === undefined ? undefined : `${pathKey(path)}:${box}`);
-  const rowDrop = useRowDropHandlers(node, path, root, applyEdit, readOnly, activeDropPath, setActiveDropPath);
+  const rowDrop = useRowDropHandlers(node, path, getRoot, parentLogic, applyEdit, readOnly, activeDropPath, setActiveDropPath);
   // The sample is only a hint: it never blocks the row from printing.
   const structureEntries = useStructureEntries(suggestionContext, node.field.trim() !== '');
   const typeWarning = condTypeWarning(structureEntries, node);
@@ -928,8 +957,9 @@ function CondRow({
     pickedField?: string,
   ) => {
     const base: CondNode = pickedField === undefined ? node : { ...node, field: pickedField };
+    const root = getRoot();
     const fieldStep = pickedField === undefined ? root : rowWith(root, node, { field: pickedField });
-    const plan = planFieldKind(base, valTypeFromDisplayType(typeName), share, KIND_CHANGE_OPTIONS);
+    const plan = planFieldKind(base, valTypeFromDisplayType(typeName), share, { autoConvert });
     if (plan.kind === 'adopt') {
       applyEdit(rowWith(root, node, { ...(pickedField === undefined ? {} : { field: pickedField }), ...plan.patch }));
       setTypeFlash((n) => n + 1);
@@ -939,10 +969,10 @@ function CondRow({
     if (plan.kind === 'convert') {
       const next = rowWith(fieldStep, base, plan.patch);
       applyEdit(next);
-      setNotice({ root: next, kind: 'undo', text: convertedNoticeText(plan.to, fieldName), action: 'undo' });
+      setNotice({ root: next, row: rowIdentity(node), kind: 'undo', text: convertedNoticeText(plan.to, fieldName), action: 'undo' });
       setTypeFlash((n) => n + 1);
     } else if (plan.kind === 'hint') {
-      setNotice({ root: fieldStep, kind: 'hint', text: sampleHintText(fieldName, plan.to, plan.share), action: plan.to });
+      setNotice({ root: fieldStep, row: rowIdentity(node), kind: 'hint', text: sampleHintText(fieldName, plan.to, plan.share), action: plan.to });
     }
   };
   // Every way out of the field box (Tab, Escape, a click away, a pick) ends
@@ -992,20 +1022,20 @@ function CondRow({
     e.stopPropagation();
     if (listWasClosed) fieldInputRef.current?.blur();
   };
-  const remove = () => applyEdit(removeAt(root, path));
-  const wrap = () => applyEdit(wrapInGroup(root, path, '$and'));
+  const remove = () => applyEdit(removeAt(getRoot(), path));
+  const wrap = () => applyEdit(wrapInGroup(getRoot(), path, '$and'));
   // NOT over any subtree is a one-child `$nor`: no new node kind, and it
   // prints and parses as plain MongoDB.
-  const negate = () => applyEdit(wrapInGroup(root, path, '$nor'));
-  const duplicate = () => applyEdit(insertAt(root, path.slice(0, -1), { ...node }));
-  const move = (delta: number) => moveRowKeepingFocus(root, path, delta, applyEdit);
-  const insert = (offset: 0 | 1) => insertRowKeepingFocus(root, path, offset, applyEdit);
+  const negate = () => applyEdit(wrapInGroup(getRoot(), path, '$nor'));
+  const duplicate = () => applyEdit(insertAt(getRoot(), path.slice(0, -1), { ...node }));
+  const move = (delta: number) => moveRowKeepingFocus(getRoot(), path, delta, applyEdit);
+  const insert = (offset: 0 | 1) => insertRowKeepingFocus(getRoot(), path, offset, applyEdit);
   // Converts on the *typed* op, not only the committed one: `toRawNode` falls
   // back to a blank pending raw node whenever the op is uncompilable (below),
   // regardless of which uncompilable text it was given, so a still-drafted
   // `$elemMatch` converts the same as a committed one would.
-  const convertToRaw = () => applyEdit(updateAt(root, path, toRawNode({ ...node, op: opToken })));
-  const toggle = () => applyEdit(updateAt(root, path, sameRow(node, toggleDisabled(node))));
+  const convertToRaw = () => applyEdit(updateAt(getRoot(), path, toRawNode({ ...node, op: opToken })));
+  const toggle = () => applyEdit(updateAt(getRoot(), path, sameRow(node, toggleDisabled(node))));
   const dim = dimFor(node);
 
   // §6 — typing an unmodelled op (e.g. $elemMatch) is no longer a dead end:
@@ -1021,12 +1051,15 @@ function CondRow({
   // problem stays on the row.
   const valueProblem = isCompilableOp(node.op) ? problem : undefined;
   const opProblem = valueProblem === undefined ? problem : undefined;
+  // Advice only (W04 §2c): the row still prints and runs.
+  const opMismatch = !opProblem && isCompilableOp(node.op) && !opAppliesTo(node.op, node.valType);
 
   const wide = React.useContext(WideContext);
   const kind = condValueKind(node);
   // Operator column: a fixed width per displayed operator text (`>=` is 2
-  // chars, `$regex` 6), from the committed operator rather than the draft, so typing in the box never moves the row.
-  const opWidth = operatorDisplay(node.op).length > 5 ? 92 : 56;
+  // chars, `$regex` 6, `$bitsAllClear` 13), from the committed operator rather than the draft, so typing in the box never moves the row.
+  const opLength = operatorDisplay(node.op).length;
+  const opWidth = opLength > 10 ? 118 : opLength > 5 ? 92 : 56;
   const valueOnFirstLine = kind === 'box' && wide;
   const hasSwitch = kind === 'exists' || kind === 'boolean';
   const columns = [
@@ -1165,6 +1198,9 @@ function CondRow({
                 // functional update.
                 symbolResolvedByPopover.current = true;
                 changeOp(s.name);
+                recordOperatorPick(s.name).catch((err: unknown) =>
+                  notify.error(getErrorMessage(err, 'Failed to save the operator ranking.')),
+                );
                 // A pick is itself a commit (per the issue's fix shape) — clear
                 // the draft so the box falls back to `node.op` (about to become
                 // `s.name`) instead of showing the typed text the pick replaced.
@@ -1186,7 +1222,7 @@ function CondRow({
           suggestionContext={suggestionContext}
           wide={wide}
           dim={dim}
-          notice={visibleNotice && toValueNotice(visibleNotice)}
+          notice={notice && toValueNotice(notice)}
           typeFlash={typeFlash}
           sampleEntry={node.field.trim() === '' ? undefined : structureEntries.get(node.field.trim())}
           sampleWarning={
@@ -1234,10 +1270,15 @@ function CondRow({
           {opProblem}
         </span>
       )}
+      {opMismatch && (
+        <span role="note" style={{ fontSize: T.fsXs, color: T.warn, lineHeight: 1.3 }}>
+          {node.op} doesn&apos;t apply to {node.valType}
+        </span>
+      )}
       <GroupWithStrip target={rowDrop.groupWith} rowKey={pathKey(path)} what="condition" />
     </div>
   );
-}
+}, sameRowProps);
 
 /** Lines a raw clause editor shows at rest; past it the text scrolls inside the box. */
 const RAW_CLAUSE_MAX_LINES = 6;
@@ -1245,10 +1286,11 @@ const RAW_CLAUSE_MAX_LINES = 6;
 const RAW_CLAUSE_LINE_PX = 18;
 const RAW_CLAUSE_PAD_PX = 4;
 
-function RawRow({
+const RawRow = React.memo(function RawRow({
   node,
   path,
-  root,
+  getRoot,
+  parentLogic,
   applyEdit,
   problem,
   readOnly,
@@ -1257,26 +1299,26 @@ function RawRow({
   canMoveUp,
   canMoveDown,
   excludedNoteId,
-}: TreeEditProps & RowMoveProps & {
+}: TreeEditProps & RowPlaceProps & {
   node: RawNode;
   path: NodePath;
   problem: string | undefined;
 }) {
   const T = themeVars;
   const onClausePaste = useCrossPaste('builder');
-  const patchJson = (json: string) => applyEdit(updateAt(root, path, { ...node, json }), `${pathKey(path)}:json`);
-  const remove = () => applyEdit(removeAt(root, path));
-  const wrap = () => applyEdit(wrapInGroup(root, path, '$and'));
+  const patchJson = (json: string) => applyEdit(updateAt(getRoot(), path, { ...node, json }), `${pathKey(path)}:json`);
+  const remove = () => applyEdit(removeAt(getRoot(), path));
+  const wrap = () => applyEdit(wrapInGroup(getRoot(), path, '$and'));
   // NOT over any subtree is a one-child `$nor`: no new node kind, and it
   // prints and parses as plain MongoDB.
-  const negate = () => applyEdit(wrapInGroup(root, path, '$nor'));
-  const duplicate = () => applyEdit(insertAt(root, path.slice(0, -1), { ...node }));
-  const move = (delta: number) => moveRowKeepingFocus(root, path, delta, applyEdit);
-  const insert = (offset: 0 | 1) => insertRowKeepingFocus(root, path, offset, applyEdit);
-  const tryParse = () => applyEdit(updateAt(root, path, tryParseRaw(node)));
-  const toggle = () => applyEdit(updateAt(root, path, toggleDisabled(node)));
+  const negate = () => applyEdit(wrapInGroup(getRoot(), path, '$nor'));
+  const duplicate = () => applyEdit(insertAt(getRoot(), path.slice(0, -1), { ...node }));
+  const move = (delta: number) => moveRowKeepingFocus(getRoot(), path, delta, applyEdit);
+  const insert = (offset: 0 | 1) => insertRowKeepingFocus(getRoot(), path, offset, applyEdit);
+  const tryParse = () => applyEdit(updateAt(getRoot(), path, tryParseRaw(node)));
+  const toggle = () => applyEdit(updateAt(getRoot(), path, toggleDisabled(node)));
   const dim = dimFor(node);
-  const rowDrop = useRowDropHandlers(node, path, root, applyEdit, readOnly, activeDropPath, setActiveDropPath);
+  const rowDrop = useRowDropHandlers(node, path, getRoot, parentLogic, applyEdit, readOnly, activeDropPath, setActiveDropPath);
   // Grows with the clause up to the cap, then scrolls inside the box. Sized by
   // hand: jsdom has no layout, and a plain `rows` would never grow.
   const jsonRef = React.useRef<HTMLTextAreaElement>(null);
@@ -1371,7 +1413,7 @@ function RawRow({
       <GroupWithStrip target={rowDrop.groupWith} rowKey={pathKey(path)} what="clause" />
     </div>
   );
-}
+}, sameRowProps);
 
 /**
  * The root's add controls. The common add is one labelled click; the rarer
@@ -1441,7 +1483,7 @@ function RootAddControls({
 function GroupView({
   node,
   path,
-  root,
+  getRoot,
   applyEdit,
   problems,
   readOnly,
@@ -1452,6 +1494,8 @@ function GroupView({
   headerExtra,
   statusLine,
   excludedNoteId,
+  notice,
+  setNotice,
 }: TreeEditProps & {
   node: GroupNode;
   path: NodePath;
@@ -1462,6 +1506,9 @@ function GroupView({
   headerExtra?: React.ReactNode;
   /** The root's status line, between its header and the list that scrolls. */
   statusLine?: React.ReactNode;
+  /** The one row notice showing, if any; each row is handed its own. */
+  notice: RowNotice | null;
+  setNotice: (notice: RowNotice) => void;
 }) {
   const T = themeVars;
 
@@ -1482,7 +1529,7 @@ function GroupView({
   const key = pathKey(path);
   const isActive = activeDropPath === key;
   const canAcceptDrop = (e: React.DragEvent): boolean =>
-    !readOnly && e.dataTransfer.types.includes(DRAGGED_FIELD_MIME);
+    !readOnly && carriesFields(e);
   const handleDragOver = (e: React.DragEvent) => {
     if (!canAcceptDrop(e)) return;
     e.preventDefault();
@@ -1496,29 +1543,29 @@ function GroupView({
     e.stopPropagation();
     setActiveDropPath(null);
     const dragged = readDragged(e);
-    if (dragged) applyEdit(insertAt(root, path, nodeFromDragged(dragged)));
+    if (dragged.length > 0) applyEdit(insertAnyOf(getRoot(), path, dragged.map(nodeFromDragged)));
   };
 
   // `insertAt` appends, so whatever is added next lands at this index.
   const nextChild = [...path, node.children.length];
   const addNode = (child: FilterNode) => {
-    applyEdit(insertAt(root, path, child));
+    applyEdit(insertAt(getRoot(), path, child));
     revealNodeAfterRender(nextChild);
   };
   const addCondition = () => addNode(emptyCond());
   const addGroup = () => addNode({ kind: 'group', logic: '$and', children: [] });
   const addRaw = () => addNode({ kind: 'raw', json: '' });
   const addTemplate = (tpl: FilterTemplate) => {
-    applyEdit(insertAt(root, path, tpl.build(new Date())));
+    applyEdit(insertAt(getRoot(), path, tpl.build(new Date())));
     focusRowFieldAfterRender(nextChild);
   };
-  const setLogic = (logic: GroupNode['logic']) => applyEdit(updateAt(root, path, { ...node, logic }));
-  const removeGroup = () => applyEdit(removeAt(root, path));
-  const toggle = () => applyEdit(updateAt(root, path, toggleDisabled(node)));
+  const setLogic = (logic: GroupNode['logic']) => applyEdit(updateAt(getRoot(), path, { ...node, logic }));
+  const removeGroup = () => applyEdit(removeAt(getRoot(), path));
+  const toggle = () => applyEdit(updateAt(getRoot(), path, toggleDisabled(node)));
   const dim = dimFor(node);
   const showEmptyState = isRoot && !readOnly && node.children.length === 0;
-  const negate = () => applyEdit(wrapInGroup(root, path, '$nor'));
-  const removeNegation = () => applyEdit(unwrapGroup(root, path));
+  const negate = () => applyEdit(wrapInGroup(getRoot(), path, '$nor'));
+  const removeNegation = () => applyEdit(unwrapGroup(getRoot(), path));
   // A nested one-child `$nor` reads as NOT of that child, so it is shown as
   // one. Adding a second child makes it an ordinary NOR group again. The root
   // never shows NOT: it has no wrapper to remove.
@@ -1772,7 +1819,7 @@ function GroupView({
                 key={key}
                 node={child}
                 path={childPath}
-                root={root}
+                getRoot={getRoot}
                 applyEdit={applyEdit}
                 problems={problems}
                 readOnly={readOnly}
@@ -1781,6 +1828,8 @@ function GroupView({
                 isRoot={false}
                 suggestionContext={suggestionContext}
                 excludedNoteId={childNoteId}
+                notice={notice}
+                setNotice={setNotice}
               />
             );
           }
@@ -1790,7 +1839,8 @@ function GroupView({
                 key={key}
                 node={child}
                 path={childPath}
-                root={root}
+                getRoot={getRoot}
+                parentLogic={node.logic}
                 applyEdit={applyEdit}
                 readOnly={readOnly}
                 activeDropPath={activeDropPath}
@@ -1800,6 +1850,8 @@ function GroupView({
                 canMoveUp={i > 0}
                 canMoveDown={i < node.children.length - 1}
                 excludedNoteId={childNoteId}
+                notice={notice !== null && notice.row === rowIdentity(child) ? notice : null}
+                setNotice={setNotice}
               />
             );
           }
@@ -1808,7 +1860,8 @@ function GroupView({
               key={key}
               node={child}
               path={childPath}
-              root={root}
+              getRoot={getRoot}
+              parentLogic={node.logic}
               applyEdit={applyEdit}
               readOnly={readOnly}
               activeDropPath={activeDropPath}
@@ -1949,6 +2002,11 @@ function seedTree(
 function FilterDrawer({ queryRaw, filterDraft, onCommit, suggestionContext }: FilterDrawerProps) {
   const T = themeVars;
   const { meta } = useCollectionWorkspace();
+  React.useEffect(() => {
+    loadBuilderPrefs().catch((err: unknown) =>
+      notify.error(getErrorMessage(err, 'Failed to read the Query Builder settings.')),
+    );
+  }, []);
   const [seed] = React.useState(() => seedTree(queryRaw, filterDraft));
   // Undo / redo history of the tree (§5.7): in memory only, so a remount (tab
   // switch, Reset, a Saved or Recent load) starts it afresh.
@@ -2172,6 +2230,17 @@ function FilterDrawer({ queryRaw, filterDraft, onCommit, suggestionContext }: Fi
     if (!canStepAgain(next)) requestAnimationFrame(() => other.current?.focus());
   };
 
+  // What the rows are handed: functions that never change, reading the last
+  // commit, so an edit in one row leaves the others unrendered (#310).
+  const latest = React.useRef({ root, applyEdit, undoStep: () => stepHistory(undo, canUndo, redoRef) });
+  React.useLayoutEffect(() => {
+    latest.current = { root, applyEdit, undoStep: () => stepHistory(undo, canUndo, redoRef) };
+  });
+  const getRoot = React.useCallback(() => latest.current.root, []);
+  const applyRowEdit = React.useCallback((next: GroupNode, key?: string) => latest.current.applyEdit(next, key), []);
+  const undoLastEdit = React.useCallback(() => latest.current.undoStep(), []);
+  const [notice, setNotice] = React.useState<RowNotice | null>(null);
+
   // Named for what they undo: a write's own Undo can be on screen at the same
   // time (the toast after a save or delete), and two buttons both called
   // "Undo" would leave a screen-reader user guessing which is which.
@@ -2271,12 +2340,12 @@ function FilterDrawer({ queryRaw, filterDraft, onCommit, suggestionContext }: Fi
 
   return (
     <WideProvider>
-    <FilterUndoContext.Provider value={() => stepHistory(undo, canUndo, redoRef)}>
+    <FilterUndoContext.Provider value={undoLastEdit}>
     <GroupView
       node={root}
       path={[]}
-      root={root}
-      applyEdit={applyEdit}
+      getRoot={getRoot}
+      applyEdit={applyRowEdit}
       problems={problems}
       readOnly={readOnly}
       activeDropPath={activeDropPath}
@@ -2285,6 +2354,8 @@ function FilterDrawer({ queryRaw, filterDraft, onCommit, suggestionContext }: Fi
       suggestionContext={suggestionContext}
       headerExtra={historyButtons}
       statusLine={statusLine}
+      notice={notice !== null && notice.root === root ? notice : null}
+      setNotice={setNotice}
     />
     </FilterUndoContext.Provider>
     </WideProvider>

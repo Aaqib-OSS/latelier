@@ -90,6 +90,7 @@
     "src/state/closedTabs.ts",
     "src/pages/Workspace/scriptDestructiveScan.ts",
     "src/pages/Workspace/views/docFieldFlatten.ts",
+    "src/pages/Workspace/views/fieldPicks.ts",
     "src/pages/Workspace/views/scrollMemory.ts",
     "src/pages/Workspace/views/columnScroll.ts",
     "src/pages/Workspace/views/fieldPathKey.ts",
@@ -182,6 +183,8 @@
     "src/utils/secretFieldPath.ts",
     "src/features/fieldSuggestions/placement.ts",
     "src/pages/Workspace/schemaSummary.ts",
+    "src/pages/Workspace/schemaValues.ts",
+    "src/pages/Workspace/schemaValueStore.ts",
     "src/utils/humanBytes.ts",
     "src/commands/rank.ts",
     "src/commands/layout.ts",
@@ -261,6 +264,8 @@
     "electron/links/appLink.ts",
     "electron/links/appLinkInbox.ts",
     "src/features/appLinks/landAppLink.ts",
-    "src/features/appLinks/linkNamespace.ts"
+    "src/features/appLinks/linkNamespace.ts",
+    "src/features/firstSteps/steps.ts",
+    "src/features/sampleData/addSampleData.ts"
   ]
 }

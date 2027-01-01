@@ -8,6 +8,7 @@ import ConnectionManager from './pages/ConnectionManager';
 import NewConnection from './pages/NewConnection';
 import Workspace from './pages/Workspace';
 import { HintsProvider } from './hints/HintsProvider';
+import { FirstStepsProvider } from './features/firstSteps/FirstStepsProvider';
 import { Splash } from './components/Splash';
 import {
   applyEditorFontSize,
@@ -17,6 +18,8 @@ import {
 } from './ThemeContext';
 import { api, getErrorMessage } from './api/atelier';
 import { loadQueryTimeLimit } from './state/queryTimeLimit';
+import { loadFormatOnRun } from './state/formatOnRun';
+import { loadVerboseLogging } from './state/verboseLogging';
 import { notify } from './theme/notifications';
 import { cssVariablesResolver, mantineTheme } from './theme/mantineTheme';
 
@@ -87,6 +90,16 @@ export default function App() {
       });
     });
   }, []);
+  // Read at boot, so the first Run already knows it; Settings applies changes live.
+  React.useEffect(() => loadFormatOnRun(), []);
+  // So the sign that verbose logging is on shows from launch.
+  React.useEffect(() => {
+    loadVerboseLogging().catch((err) => {
+      notify.error(getErrorMessage(err, 'Could not read the verbose logging setting.'), {
+        id: 'verbose-logging-read-failed',
+      });
+    });
+  }, []);
   return (
     <MantineProvider
       theme={mantineTheme}
@@ -100,8 +113,10 @@ export default function App() {
             width as well as at 1280. */}
         <Notifications position="bottom-left" />
         <HintsProvider>
-          {splashVisible && <Splash />}
-          <RouterProvider router={router} />
+          <FirstStepsProvider>
+            {splashVisible && <Splash />}
+            <RouterProvider router={router} />
+          </FirstStepsProvider>
         </HintsProvider>
       </ModalsProvider>
     </MantineProvider>

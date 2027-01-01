@@ -30,7 +30,9 @@ import {
   validatePipeline,
   isWriteStage,
   runBlockedReason,
+  formatBody,
 } from './pipeline';
+import { formatOnRun } from '../../../state/formatOnRun';
 import { isUnordered } from './resultScope';
 import { closeRemoved, openAdded, openSet, setMultiOpen, toggleOpenStage } from './stageOpen';
 import { StageAccordion } from './StageAccordion';
@@ -63,6 +65,7 @@ import { aggregateCode, CODE_LANGS, type CodeLang } from '../../../utils/driverC
 import { copyToClipboard } from '../../../utils/clipboard';
 import { latestPaste } from '../../../state/pasteClock';
 import { settlePasteWarning } from '../../../state/pasteWarning';
+import { useFirstSteps } from '../../../features/firstSteps/FirstStepsContext';
 import { consumeTabRequest, subscribeTabRequests, tabRequested } from '../tabRequest';
 
 /** The stages column beside the preview (A01 §9.1): its width at 1440 and its limits. */
@@ -129,6 +132,7 @@ export function AggregationTab({
   // Per-stage preview race guard (N0.4): a dedicated monotonic token per
   // stageId, separate from the main Run path's runTokenRef/running above —
   // reusing those would let the two paths clobber each other.
+  const { complete: completeFirstStep } = useFirstSteps();
   const previewTokenRef = React.useRef(new Map<number, number>());
   const [previewLoading, setPreviewLoading] = React.useState<Set<number>>(
     () => new Set(),
@@ -413,11 +417,31 @@ export function AggregationTab({
     return next;
   }, [stages, onPatch]);
 
+  // A03 §3.1: only a Run formats. Run up to stage and Explain leave the text as
+  // typed, so neither marks the last result stale over whitespace.
+  const formatStagesOnRun = React.useCallback(
+    (repaired: Stage[]): Stage[] => {
+      if (!formatOnRun()) return repaired;
+      let changed = false;
+      const next = repaired.map((s) => {
+        const body = s.enabled ? formatBody(s.body) : s.body;
+        if (body === s.body) return s;
+        changed = true;
+        return { ...s, body };
+      });
+      if (!changed) return repaired;
+      onPatch({ stages: next });
+      markDirty();
+      return next;
+    },
+    [onPatch, markDirty],
+  );
+
   const executeRun = React.useCallback(
     async (allowWrite: boolean) => {
       if (!validation.ok) return;
       const pasteAtStart = latestPaste();
-      const runStages = repairStageBodies();
+      const runStages = formatStagesOnRun(repairStageBodies());
       const runSigs = pipelineSigs(runStages);
       const isCurrent = pipelineCheck();
       setHistoryOpen(false);
@@ -449,6 +473,8 @@ export function AggregationTab({
             pipelineSig: runSigs.pipeline,
           };
           onPatch({ lastRun });
+          // A full run samples every stage, so each card shows its preview.
+          if (Object.keys(result.stageSamples).length > 0) completeFirstStep('preview-stage');
           // A Cross-Connection Paste warning ends with the Run it was waiting for.
           if (tabId !== undefined) settlePasteWarning(tabId, result.rows.length, pasteAtStart);
           previewGenRef.current += 1;
@@ -548,7 +574,7 @@ export function AggregationTab({
         }
       }
     },
-    [connectionId, dbName, collection, repairStageBodies, validation.ok, onPatch, pipelineCheck, lastRunRef, tabId],
+    [connectionId, dbName, collection, repairStageBodies, formatStagesOnRun, validation.ok, onPatch, pipelineCheck, lastRunRef, tabId, completeFirstStep],
   );
 
   // Every way of asking for a run that cannot start — the fake-disabled
@@ -615,6 +641,7 @@ export function AggregationTab({
       // first, or by a tab change: drop it rather than clobber the newer result.
       if (!latest() || previewGenRef.current !== gen) return;
       setPreviews((prev) => ({ ...prev, [stageId]: { sample: preview.sample, count: preview.count, sig } }));
+      completeFirstStep('preview-stage');
     } catch (e) {
       // Same guard: a superseded failed preview must not toast over a
       // newer success (or a newer failure already surfaced).
@@ -847,6 +874,10 @@ export function AggregationTab({
   if (running) runTip = 'Cancel the run';
   else if (blockedReason) runTip = blockedReason;
 
+  const pasteTarget = React.useMemo(
+    () => (tabId === undefined ? undefined : { tabId, connectionId }),
+    [tabId, connectionId],
+  );
   const suggestionContext = React.useMemo<SuggestionContext | null>(() => {
     if (!connectionId || !dbName || !collection) return null;
     return {
@@ -1113,7 +1144,7 @@ export function AggregationTab({
             previewLoading={previewLoading}
             darkMode={darkMode}
             suggestionContext={suggestionContext}
-            pasteTarget={tabId === undefined ? undefined : { tabId, connectionId }}
+            pasteTarget={pasteTarget}
             freshPreviews={freshPreviews}
             onAdd={onAddStage}
             onToggleActive={onSelectStage}

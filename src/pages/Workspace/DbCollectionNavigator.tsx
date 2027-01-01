@@ -55,7 +55,6 @@ import { enterRow, isPlainTab } from '../../hooks/enterRow';
 import { keepFocusOnRemoval } from '../../hooks/keepFocusOnRemoval';
 import { listScrollerProps } from '../../hooks/listScrollerProps';
 import { ownGet } from '../../utils/ownProperty';
-import { onCollectionChanged } from '../../state/collectionChanges';
 import { isContextMenuKey, anchorForRow } from '../../utils/contextMenuKey';
 
 export interface NavigatorOpenInput {
@@ -118,6 +117,8 @@ export interface DbCollectionNavigatorProps {
   onOpenServer?: (connectionId: string) => void;
   /** Opens the connection form, from the footer's `+ Add connection`. */
   onAddConnection?: () => void;
+  /** Drawn at the foot of the tree, above `+ Add connection`: the First steps list. */
+  footer?: React.ReactNode;
   /** Fired after a collection/view drop, so the caller can close any tab still pointing at it. */
   onCollectionDropped?: (connectionId: string, dbName: string, collection: string) => void;
   /** Fired after a database drop; every open tab on it should close. */
@@ -319,6 +320,7 @@ export function DbCollectionNavigator({
   openCollections,
   onOpenServer,
   onAddConnection,
+  footer,
   onCollectionDropped,
   onDatabaseDropped,
   onCollectionRenamed,
@@ -616,13 +618,6 @@ export function DbCollectionNavigator({
     [caches, loadColls],
   );
 
-  // A write made outside the tree (Save as view in a pipeline tab) lists
-  // itself here.
-  React.useEffect(
-    () => onCollectionChanged((c) => refreshDb(c.connectionId, c.dbName)),
-    [refreshDb],
-  );
-
   // Re-populates every previously-expanded DB (except the active one, already
   // re-fetched elsewhere) after a whole-connection refresh. Its loads are
   // forced: an emptied cache means the old in-flight answers are not wanted.
@@ -688,7 +683,6 @@ export function DbCollectionNavigator({
     cancelDropDb,
     handleDatabaseDropped,
     closeImport,
-    handleImported,
   } = useNavigatorDialogs({
     refreshDb,
     refreshAll,
@@ -1660,6 +1654,8 @@ export function DbCollectionNavigator({
         </div>
       )}
 
+      {footer}
+
       {onAddConnection && (
         <div
           style={{
@@ -1756,9 +1752,6 @@ export function DbCollectionNavigator({
           readOnly={readOnlyOf(importTarget.connectionId)}
           returnFocusTo={menuTrigger}
           onClose={closeImport}
-          onImported={handleImported}
-          onPartialImport={handleImported}
-          onUndone={handleImported}
         />
       )}
 

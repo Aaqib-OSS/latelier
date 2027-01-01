@@ -18,9 +18,9 @@ import { buildUpdateRequest, setAtSegments } from './Workspace/documentDiff';
 import { copyToClipboard } from '../utils/clipboard';
 import { CODE_LANGS } from '../utils/driverCode';
 import { copyQueryAsCode } from './Workspace/copyQueryCode';
-import { BUILDER_DEFAULT_PX, BUILDER_MIN_PCT } from './Workspace/panelSizes';
+import { BUILDER_DEFAULT_PX } from './Workspace/panelSizes';
 import { ONE_PANEL_BUILDER_PX } from './Workspace/sidePanels';
-import type { CollectionView, SavedQuerySummary, ServerSection, WorkspaceTab } from '@shared/types';
+import type { CollectionView, FirstStepId, SavedQuerySummary, ServerSection, WorkspaceTab } from '@shared/types';
 import { DEFAULT_AGGREGATION_TAB_STATE, DEFAULT_SCHEMA_TAB_STATE } from '@shared/defaults';
 import { useReferenceRules } from '../features/references/useReferenceRules';
 import { useReferenceDrawer } from './Workspace/useReferenceDrawer';
@@ -34,10 +34,14 @@ import { useQueryRunner } from './Workspace/useQueryRunner';
 import { recordFilterStep } from './Workspace/filterStep';
 import { parsePastedObjectId } from '../commands/pastedId';
 import type { RunnerTarget } from './Workspace/useQueryRunner';
-import { forgetUndo, registerCollectionRerun, type UndoTarget } from './Workspace/undoStore';
+import { forgetUndo, registerCollectionRerun, registerTabRetarget, rerunCollection, type UndoTarget } from './Workspace/undoStore';
+import { notifyCollectionChanged } from '../state/collectionChanges';
 import { useWorkspacePanelPrefs } from './Workspace/useWorkspacePanelPrefs';
 import { useNavigatorData, useNavigatorStatusSync } from './Workspace/useNavigatorData';
 import { ownGet } from '../utils/ownProperty';
+import { AddSampleDataDialog } from '../features/sampleData/AddSampleDataDialog';
+import { SAMPLE_DB } from '../features/sampleData/sampleDataset';
+import { mostRecentlyConnected } from './Workspace/locationModel';
 import type { DbInfo } from '@shared/ipc';
 import { useConnectionDialogs } from './Workspace/useConnectionDialogs';
 import { useDocumentDialogs } from './Workspace/useDocumentDialogs';
@@ -55,6 +59,7 @@ import { useRegisterObjects } from '../commands/useRegisterObjects';
 import type { PaletteObject } from '../commands/types';
 import { collectionObject } from './Workspace/collectionObject';
 import { databaseObject, savedObject, tabObject } from './Workspace/paletteObjects';
+import { retainSchemaValues } from './Workspace/schemaValueStore';
 import { activateTab, closeTabGuarded, tabLabel } from './Workspace/tabActions';
 import {
   confirmDeleteSaved,
@@ -74,6 +79,9 @@ import { useLatest } from '../commands/useLatest';
 import { usePaletteApi } from '../commands/CommandPalette';
 import { HINTS_SUPPRESSED, useFeatureHint } from '../hints/useFeatureHint';
 import { useHints } from '../hints/HintsContext';
+import { focusNavigator } from './Workspace/focusNavigator';
+import { useFirstSteps } from '../features/firstSteps/FirstStepsContext';
+import { FIRST_STEPS } from '../features/firstSteps/steps';
 import { FeatureHint } from '../hints/FeatureHint';
 import { useAgentAccessRead } from '../features/agentAccess/useAgentAccessState';
 import { useSidebarMode, type SidebarMode } from '../features/agents/useSidebarMode';
@@ -190,9 +198,8 @@ function WorkspaceInner() {
       handle.resize(BUILDER_DEFAULT_PX);
       return;
     }
-    // Floor at BUILDER_MIN_PCT in case a stored split is narrower than draggable.
-    const pct = Math.max(innerHSplitRef.current, BUILDER_MIN_PCT);
-    handle.resize(`${pct}%`);
+    // The panel's own pixel bounds clamp a split the window is too narrow or wide for.
+    handle.resize(`${innerHSplitRef.current}%`);
   }, [innerHSplitRef, innerHSplitStoredRef, onePanelOnly]);
 
   const toggleBuilder = React.useCallback(() => {
@@ -324,6 +331,7 @@ function WorkspaceInner() {
   );
 
   const hints = useHints();
+  const { complete: completeFirstStep } = useFirstSteps();
 
   const lastRunDocs = activeCollection?.state.lastRun?.documents;
   const refsConfigureWhen = React.useMemo(() => {
@@ -338,7 +346,11 @@ function WorkspaceInner() {
         Object.keys(doc as Record<string, unknown>).some(looksLikeForeignIdField),
     );
   }, [lastRunDocs, referenceRules.loaded, referenceRules.error, referenceRules.rules.length]);
-  const refsConfigureHint = useFeatureHint('refs.configure', refsConfigureWhen);
+  // Where a hint asked for from First steps has its anchor: an open collection on screen, on its own view.
+  const collectionOnScreen = activeCollection !== null && !isKnownNotConnected(focusedConnection);
+  const documentsOnScreen = collectionOnScreen && activeView === 'documents';
+  const refsConfigureHint = useFeatureHint('refs.configure', refsConfigureWhen, documentsOnScreen);
+  const aggregationPreviewHint = useFeatureHint('aggregation.preview', false, collectionOnScreen);
 
   // Saved vs Dormant isn't a `status` distinction — it's whether any tab is
   // still open on the Connection, which only this component tracks.
@@ -496,6 +508,7 @@ function WorkspaceInner() {
       !queryRunner.isLoading &&
       findProblem(activeCollection.state) === null &&
       savedCreateCount === 0,
+    documentsOnScreen,
   );
 
   // Auto-runs the base query on a fresh/restored tab landing on Documents
@@ -722,11 +735,13 @@ function WorkspaceInner() {
   // so an unrelated re-render doesn't cascade through every child.
   // `useQueryRunner` returns a fresh object each render; depend on `run` alone.
   const { run, cancel: cancelRun, isRunning } = queryRunner;
+  const onUserRun = React.useCallback(() => completeFirstStep('run-query'), [completeFirstStep]);
   const collectionTabActions = useCollectionTabActions({
     activeCollectionRef,
     tabs,
     run,
     cancel: cancelRun,
+    onUserRun,
   });
   const {
     patchActiveCollection,
@@ -796,6 +811,17 @@ function WorkspaceInner() {
         for (const t of resolveNamespaceTargets(ns)) void run(undefined, t);
       }),
     [resolveNamespaceTargets, run],
+  );
+  React.useEffect(
+    () =>
+      registerTabRetarget(async (from, newCollection) => {
+        // Read before the move: `tabsRef` follows it only after a render.
+        const moved = resolveNamespaceTargets(from);
+        // A tab that did not move must not be filled with the other name's rows.
+        if (!(await tabsRef.current.retargetCollection({ ...from, newCollection }))) return;
+        for (const t of moved) void run(undefined, { ...t, collection: newCollection });
+      }),
+    [resolveNamespaceTargets, run, tabsRef],
   );
   const activeIsView =
     activeCollection !== null &&
@@ -965,19 +991,25 @@ function WorkspaceInner() {
       openDocuments,
     ],
   );
+  const metaTabId = activeCollection?.id;
+  const metaConnectionId = activeCollection?.connectionId;
+  const metaDbName = activeCollection?.dbName;
+  const metaCollection = activeCollection?.collection;
+  // Keyed on the identity's own fields: the tab is a new object on every
+  // keystroke, and every result row reads this (#310).
   const workspaceMeta = React.useMemo<CollectionWorkspaceMeta | null>(
     () =>
-      activeCollection
+      metaTabId !== undefined && metaConnectionId !== undefined && metaDbName !== undefined && metaCollection !== undefined
         ? {
-            connectionId: activeCollection.connectionId,
-            dbName: activeCollection.dbName,
-            collection: activeCollection.collection,
-            tabId: activeCollection.id,
+            connectionId: metaConnectionId,
+            dbName: metaDbName,
+            collection: metaCollection,
+            tabId: metaTabId,
             isLoading: showLoading,
             isView: activeIsView,
           }
         : null,
-    [activeCollection, showLoading, activeIsView],
+    [metaTabId, metaConnectionId, metaDbName, metaCollection, showLoading, activeIsView],
   );
   // `actions` is the `workspaceActions` reference itself, not a rewrap, so
   // its identity only changes when that memo's own deps do.
@@ -1160,7 +1192,7 @@ function WorkspaceInner() {
         shortcut: '⌘↵',
         keywords: ['execute', 'find'],
         when: () => activeCollectionRef.current !== null,
-        perform: () => { void queryRunner.run(); },
+        perform: () => { void queryRunner.run(undefined, undefined, onUserRun); },
       },
       {
         // Registered here, not in BuilderPane, which is unmounted while collapsed.
@@ -1345,6 +1377,58 @@ function WorkspaceInner() {
     [panelPrefsRef, navigatorDispatch, setNavigatorRevealRequest],
   );
 
+  // A database this page just created or filled: list it, and open its branch.
+  const showDatabase = React.useCallback(
+    async (connectionId: string, dbName: string) => {
+      await loadDbs(connectionId, { force: true });
+      navigatorDispatch({ type: 'expandedConnSet', id: connectionId });
+      navigatorDispatch({ type: 'dbExpandedSet', connectionId, dbName, value: true });
+      await loadColls(connectionId, dbName, { force: true });
+    },
+    [loadDbs, loadColls, navigatorDispatch],
+  );
+
+  // Sample data (W01 §14.7.1), for the Connection in front: the Focused Tab's,
+  // or with no tab the one the canvas names.
+  const [sampleDataFor, setSampleDataFor] = React.useState<string | null>(null);
+  const sampleDataConnection = connections.find((c) => c.id === sampleDataFor);
+  const onSampleDataWritten = React.useCallback(
+    (connectionId: string, collections: string[]) => {
+      for (const collection of collections) {
+        // A dropped sample database leaves these behind for the same names.
+        forgetUndo({ connectionId, dbName: SAMPLE_DB, collection });
+        invalidateSampleSchemaCache(connectionId, SAMPLE_DB, collection);
+        // A tab kept open from before the database was dropped shows what it holds now.
+        notifyCollectionChanged({ connectionId, dbName: SAMPLE_DB, collection });
+        rerunCollection({ connectionId, dbName: SAMPLE_DB, collection });
+      }
+      void showDatabase(connectionId, SAMPLE_DB);
+    },
+    [showDatabase],
+  );
+  const inFront = active ? focusedConnection : mostRecentlyConnected(connections);
+  const inFrontCache = inFront ? ownGet(navigatorTree.caches, inFront.id) : undefined;
+  const sampleDataOffer =
+    inFront?.status === 'connected' && !inFront.readOnly && inFrontCache?.dbs && !inFrontCache.err
+      ? { id: inFront.id, exists: inFrontCache.dbs.some((d) => d.name === SAMPLE_DB) }
+      : null;
+  const sampleDataOfferId = sampleDataOffer?.id ?? null;
+  const sampleDataExists = sampleDataOffer?.exists ?? false;
+  useRegisterCommands(
+    [
+      {
+        id: 'connection.add-sample-data',
+        title: 'Add sample data…',
+        group: 'connection',
+        keywords: ['example', 'demo', 'try'],
+        when: (ctx) => ctx.pathname === '/workspace' && sampleDataOfferId !== null,
+        disabledReason: () => (sampleDataExists ? `${SAMPLE_DB} already exists on this server` : null),
+        perform: () => setSampleDataFor(sampleDataOfferId),
+      },
+    ],
+    [sampleDataOfferId, sampleDataExists],
+  );
+
   // One Collection object per collection, and one Database object per
   // database, of every connected Connection (X07 §13.5), from what the
   // navigator has already listed: the sweep above lists the focused one, and
@@ -1507,13 +1591,13 @@ function WorkspaceInner() {
               }
               const patch = { queryRaw: text, filterDraft: undefined };
               tabsRef.current.patchCollectionState(now.id, patch);
-              void run(patch);
+              void run(patch, undefined, onUserRun);
             },
           };
         },
       },
     ],
-    [run],
+    [run, onUserRun],
   );
 
   // Keyboard shortcuts
@@ -1686,6 +1770,11 @@ function WorkspaceInner() {
       openConnection(focusedConnection.id);
     }
   }, [tabs.loading, connectionsLoading, focusedConnection, openConnection]);
+
+  // A closed tab takes its sampled values with it (W16 §17).
+  React.useEffect(() => {
+    if (!tabs.loading) retainSchemaValues(tabs.tabs.map((t) => t.id));
+  }, [tabs.tabs, tabs.loading]);
 
   // Closes one Connection's tabs, surfacing a title on failure rather than
   // swallowing it. Shared by disconnect and delete confirmation flows.
@@ -1883,8 +1972,8 @@ function WorkspaceInner() {
     tabs.patchCollectionState(tab.id, { ...patch, filterDraft: undefined, ...(pending.agentSeeded ? { agentSeeded: true } : {}) });
     // The saved list's `onLoaded`: clears the query bar's held complaints and reseeds the drawer.
     setSavedLoadGen((n) => n + 1);
-    if (pending.run) void run(patch, { ...tab, state: { ...tab.state, ...patch } });
-  }, [tabs, pendingSavedTick, run, isRunning, expandBuilder]);
+    if (pending.run) void run(patch, { ...tab, state: { ...tab.state, ...patch } }, onUserRun);
+  }, [tabs, pendingSavedTick, run, onUserRun, isRunning, expandBuilder]);
   /** Opens a collection's tab, reused when it has one, with no automatic run before `onOpen` has set what holds it. */
   const openUnrun = React.useCallback(
     async (target: { connectionId: string; dbName: string; collection: string }, onOpen: (tab: { id: string }) => void) => {
@@ -2142,6 +2231,24 @@ function WorkspaceInner() {
     onAdd: openAddConnectionModal,
   };
 
+  // A click on a First step (X06 §9) shows the way; only doing it ticks it.
+  const onFirstStep = (id: FirstStepId): string | null => {
+    const step = FIRST_STEPS.find((s) => s.id === id)!;
+    if (id === 'open-collection' || (step.needsCollection && !collectionOnScreen)) {
+      focusNavigator();
+      return id === 'open-collection'
+        ? 'Choose a collection in the navigator.'
+        : `${step.label} needs an open collection. Choose one in the navigator.`;
+    }
+    if (id === 'find-action') {
+      palette.open();
+      return null;
+    }
+    if (id !== 'preview-stage') selectActiveView('documents');
+    hints.request(step.hint!);
+    return null;
+  };
+
   const welcome = !connectionsLoading && connections.length === 0;
 
   const timeZone = useTimeZone();
@@ -2240,6 +2347,7 @@ function WorkspaceInner() {
         navigatorData={navigatorData}
         onOpenReferences={() => setRefEditorOpen(true)}
         navigatorDialogRequest={navigatorDialogRequest}
+        onFirstStep={onFirstStep}
         onNavigatorDialogHandled={clearNavigatorDialog}
         navigatorRevealRequest={navigatorRevealRequest}
         setNavigatorRevealRequest={setNavigatorRevealRequest}
@@ -2274,6 +2382,8 @@ function WorkspaceInner() {
         switcherProps={switcherProps}
         navigatorData={navigatorData}
         onSearchCollections={palette.openCollections}
+        onAddSampleData={setSampleDataFor}
+        onDatabaseChanged={(id, dbName) => void showDatabase(id, dbName)}
         active={active}
         openConnection={openConnection}
         onWelcomeSaved={(id) => void connectionDialogs.handleConnectionSaved(id, { connect: true })}
@@ -2361,10 +2471,19 @@ function WorkspaceInner() {
         setQueryBarSaveOpen={setQueryBarSaveOpen}
         setSavedRefreshKey={setSavedRefreshKey}
         refsConfigureHint={refsConfigureHint}
+        aggregationPreviewHint={aggregationPreviewHint}
+        onOpenAggregation={() => selectActiveView('aggregation')}
         tabsPinHint={tabsPinHint}
         savedCreateHint={savedCreateHint}
         runExecuteHint={runExecuteHint}
       />
+      {sampleDataConnection && (
+        <AddSampleDataDialog
+          connection={sampleDataConnection}
+          onClose={() => setSampleDataFor(null)}
+          onWritten={onSampleDataWritten}
+        />
+      )}
       <SavedPaletteObjects
         connectionId={focusedConnectionId}
         connectionName={focusedConnection?.name}

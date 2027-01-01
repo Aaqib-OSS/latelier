@@ -272,6 +272,7 @@ Supersedes §10.
 
 - Left to right: the 70px traffic-light inset, a sidebar toggle (tooltip `Toggle sidebar ⌘B`; it replaces the edge notch), the breadcrumb, a drag spacer, the search field (§14.3), **Console** ([W11 §8](./W11-mongo-shell.md)), Settings, and a Query Builder toggle at the right edge. The theme toggle is gone from the bar ([X01 §8](./X01-theme-window-state.md)).
 - **Query Builder toggle**: the sidebar toggle's twin, mirrored to the bar's right edge because the panel it opens, the Inspector ([W05 §9.7](./W05-query-bar.md)), is on that side. Tooltip and accessible name `Toggle Query Builder ⌘⇧B`, `aria-pressed` while the panel is on screen. With no collection tab on Documents it is disabled and its tooltip says to open one: there is no panel to show, only a stored choice to flip. Not drawn on the welcome canvas's bare bar.
+- **Below 1100px** of window width the sidebar and the Inspector do not share the window: opening either closes the other ([W15 §16](./W15-query-composition.md)).
 - **Breadcrumb**: `● {connection} › {database} › {collection}`, inside `<nav aria-label="Location">`. Three buttons; the dot carries the Connection's colour and status; the last segment is weight 600. It states the Focused Tab's identity, once.
   - The connection segment opens the Connection Switcher ([X16 §13](./X16-multi-connection.md)).
   - The database segment lists that Connection's databases; choosing one lists its collections in the same dropdown.
@@ -327,6 +328,46 @@ The last run's count, the plan badge and the pager are not here. They sit on the
 ### 14.7 A Connection open, no tab
 
 The canvas shows a 560px column: `{connection} is connected`, up to eight of its collections by name (with document counts when the navigator already knows them) as rows that open a tab, and `Search collections ⌘P`. The old state told the user to "select a collection from the sidebar" above a button reading "Open a collection" that opened a modal: two instructions for one step.
+
+#### 14.7.1 A server with no database yet
+
+> **Implemented** (#38).
+
+When the Connection's server has no database other than `admin`, `config` and `local`, the canvas has nothing to list. It reads `There are no databases on this server yet.` and offers three ways to have one, in place of the search button:
+
+- **Try it with sample data**, `Add sample data…`.
+- **Create a collection**: the New collection drawer with its database field ([X15](./X15-dialog-consolidation.md)).
+- **Import a file**: a file is imported into a collection, so the same drawer comes first and says so, then the import dialog opens on the new collection.
+
+**When it is offered.** Not on a Read-Only Connection. Not when the database list failed, and not when the server answers with no database at all: every server has system databases, so an answer without them is a user who may not list them. "Could not read" is not "empty". The navigator's listing leaves the system databases out, so an empty one is checked with one whole listing (`meta:listDatabases` with `includeSystem`).
+
+**Sample data.**
+
+- A confirmation comes first. It names the Connection and the host, and says what is created: the database `latelier_sample`, with 3 collections and 580 documents. They are `customers` (50), `products` (30) and `orders` (500). `orders.customerId` and `orders.productId` hold ids of the other two, so references ([X05](./X05-document-references.md)) can be tried.
+- The documents ship with the app and are built from a fixed seed: the same ones, with the same `_id`s, every time.
+- They are written in that order through `doc:insertMany`, so the audit log records the three inserts ([X13](./X13-operation-audit-log.md)). No new channel.
+- The databases are listed again just before the write. If `latelier_sample` exists, or the list cannot be read, nothing is written.
+- If an insert fails, the writing stops. The dialog shows the error and names what was written, including a collection left in doubt by a dropped connection. Nothing is dropped automatically, and the dialog offers no second try until the database is gone.
+- Once written, the database is open in the navigator and its collections are listed on the canvas, with focus on the first.
+- Removing it is the ordinary Drop database.
+- The palette has `Add sample data…` for the Focused Tab's Connection, or with no tab the one the canvas names, when it is open, not Read-Only and its databases were read; other databases may exist. Where the server lists no database at all, not even its own, the dialog says so and writes nothing. It is greyed, with the reason, while `latelier_sample` exists.
+
+There is no hosted sample Connection: it would need a public server, its running cost, and a credential in a public repository.
+
+Acceptance criteria:
+
+- A server with only system databases shows the offer. A failed list, a list with no database at all, a Read-Only Connection and a server with a user database do not.
+- Nothing is written before the confirmation, and the confirmation names the Connection and the host.
+- Nothing is written when `latelier_sample` exists.
+- A failure part-way names what was written.
+- Every control is reachable from the keyboard.
+
+Test cases:
+
+- **Unit** (`sample-data`): the "server is empty" rule; the documents' ids resolve; the writer's order, refusals and failures; what the dialog says.
+- **Integration** (`sample-data`): written once and audited; refused when the database exists, and on a Read-Only Connection.
+- **Component** (`sample-data`): the offer and its absences; the confirmation; success, failure and retry; Create a collection; Import a file; the palette command.
+- **E2E** (`w01-first-run`): first run on an empty server, add sample data, open `orders`.
 
 ### 14.8 Reopen closed tab
 

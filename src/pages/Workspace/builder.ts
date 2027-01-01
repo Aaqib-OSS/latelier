@@ -32,6 +32,26 @@ export const FIELD_OPS: Record<ValType, MqlOp[]> = {
   array:    ['$in', '$nin', '$all', '$exists', '$type', '$size'],
 };
 
+const RANGE_OPS: ReadonlySet<string> = new Set(['$gt', '$gte', '$lt', '$lte']);
+
+/**
+ * Whether the row's advisory stays quiet for `op` on a `valType` row. The
+ * table is `FIELD_OPS`, plus the combinations it does not offer but that mean
+ * what they say: a row's type is read off its operand, so `$size`, `$mod` and
+ * the bit masks carry the operand's type rather than the field's.
+ */
+export function opAppliesTo(op: string, valType: ValType): boolean {
+  if ((FIELD_OPS[valType] as readonly string[]).includes(op)) return true;
+  // A list of values of any type.
+  if (op === '$in' || op === '$nin') return true;
+  // `{ $size: 2 }` is a number aimed at an array.
+  if (op === '$size') return valType === 'number';
+  // `{ $mod: [4, 0] }` and `{ $bitsAllSet: [1, 5] }` are lists aimed at a number.
+  if (valType === 'array') return op === '$eq' || op === '$ne' || op === '$mod' || op.startsWith('$bits');
+  // Ranges over ids are how documents are paged by creation time.
+  return valType === 'objectid' && RANGE_OPS.has(op);
+}
+
 export function valTypeFromDisplayType(dt: DisplayType | undefined): ValType {
   switch (dt) {
     case 'objectid': return 'objectid';
@@ -509,6 +529,35 @@ export interface DraggedField {
   value: unknown;
   /** The field's names from the document root, set only when one holds a dot, which `field` would read as nesting. */
   segments?: string[];
+}
+
+/** Several fields in one drag: a JSON array of `DraggedField`. */
+export const DRAGGED_FIELDS_MIME = 'application/x-atelier-fields';
+
+function isDraggedField(v: unknown): v is DraggedField {
+  const dragged = v as DraggedField | null;
+  return typeof dragged?.field === 'string' && dragged.value !== undefined;
+}
+
+/**
+ * The dropped fields: one, several, or none for a payload no drop target
+ * should act on, which is one that is missing, not JSON, or not made of fields
+ * with a value. `null` and bare scalars parse too; the field check refuses
+ * them. An empty name is a real one. A field can legitimately hold `undefined`
+ * (BSON's Undefined type): the drag sources refuse to start such a drag, and
+ * this covers any other payload, since `condFromDragged` crashes on one.
+ */
+export function parseDragged(getData: (mime: string) => string): DraggedField[] {
+  const several = getData(DRAGGED_FIELDS_MIME);
+  let parsed: unknown;
+  try {
+    parsed = several ? JSON.parse(several) : [JSON.parse(getData(DRAGGED_FIELD_MIME))];
+  }
+  // Stryker disable next-line BlockStatement: an emptied catch leaves `parsed` undefined, which the array check below turns into the same []
+  catch {
+    return [];
+  }
+  return Array.isArray(parsed) && parsed.every(isDraggedField) ? parsed : [];
 }
 
 /**
