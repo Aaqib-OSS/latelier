@@ -24,6 +24,7 @@ import type {
   ConnectionSummary,
   AggregationTabState,
   SavedQuerySummary,
+  ScriptTabState,
   SchemaTabState,
 } from '@shared/types';
 import type { WorkspaceTabsState } from '../../state/workspaceTabs';
@@ -45,7 +46,8 @@ import type { IndexCreateRequest } from '../IndexesTab';
 import { QueryBar } from './QueryBar';
 import { ResultViewer } from './ResultViewer';
 import { BuilderPane } from './BuilderPane';
-import { openSavedPipeline, renameOpenPipelines } from './savedActions';
+import { openSavedPipeline, renameOpenPipelines, unlinkOpenPipelines } from './savedActions';
+import type { SavedScriptActions } from './ScriptSaveControls';
 import { ResizeHandle } from './ResizeHandle';
 import { Inspector, type InspectorTab, type PlanRequest } from './Inspector';
 import { MongoShellPane } from './MongoShellPane';
@@ -252,6 +254,7 @@ export interface PanelBodyProps {
   dark: boolean;
   builderPanelRef: React.RefObject<PanelImperativeHandle | null>;
   toggleBuilder: () => void;
+  savedScripts: SavedScriptActions;
   /** See `IndexCreateRequest` — scoped to `collection`'s own tab by the caller (`Workspace.tsx`) before it reaches here. */
   structureInitialCreate?: IndexCreateRequest | null;
   onStructureInitialCreateConsumed?: () => void;
@@ -282,6 +285,7 @@ export function PanelBody({
   openConnection,
   onWelcomeSaved,
   activeScript,
+  savedScripts,
   collection,
   dark,
   builderPanelRef,
@@ -322,12 +326,25 @@ export function PanelBody({
   const openSavedInTab = React.useCallback(
     (saved: SavedQuerySummary) => {
       if (saved.kind === 'aggregation') void openSavedPipeline(tabs, saved);
-      else if (saved.kind === 'script') void tabs.openScript({ connectionId: saved.connectionId });
     },
     [tabs],
   );
+  // Bound to the tab they were made for, not to the one in front when they are
+  // called: a run or a save started here can land after the user has moved on.
+  const scriptTabId = activeScript?.id;
+  const { patchScriptState } = tabs;
+  const patchScript = React.useCallback(
+    (patch: Partial<ScriptTabState>) => {
+      if (scriptTabId) patchScriptState(scriptTabId, patch);
+    },
+    [scriptTabId, patchScriptState],
+  );
   const renameSavedPipelines = React.useCallback(
     (saved: SavedQuerySummary, name: string) => renameOpenPipelines(tabs, saved.id, name),
+    [tabs],
+  );
+  const unlinkSavedPipelines = React.useCallback(
+    (saved: SavedQuerySummary) => unlinkOpenPipelines(tabs, saved.id),
     [tabs],
   );
   // The header sits above every view, so it never remounts: it re-reads its
@@ -346,7 +363,6 @@ export function PanelBody({
     onePanelOnly,
   } = panelPrefs;
   const {
-    patchActiveScript,
     selectActiveView,
     clearActiveFilter,
     handleColumnResize,
@@ -539,7 +555,8 @@ export function PanelBody({
             tab={activeScript}
             defaultDb={focusedConnection?.defaultDb}
             connectionName={focusedConnection?.name}
-            onPatch={patchActiveScript}
+            onPatch={patchScript}
+            savedScripts={savedScripts}
           />
         ) : collection ? (
             // Off Documents the builder shuts to its rail but stays mounted (hidden),
@@ -613,6 +630,7 @@ export function PanelBody({
                         onLoaded={bumpLoadGen}
                         onOpenInTab={openSavedInTab}
                         onSavedRenamed={renameSavedPipelines}
+                        onSavedDeleted={unlinkSavedPipelines}
                         builderOpen={!builderCollapsed}
                         onToggleBuilder={toggleBuilder}
                       />

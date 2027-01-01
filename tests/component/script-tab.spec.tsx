@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { clearUndoStore, latestUndo, recordUndo } from '../../src/pages/Workspace/undoStore';
-import { describe, it, expect, afterEach, vi } from 'vitest';
+import { beforeAll, describe, it, expect, afterEach, vi } from 'vitest';
 import type { IpcApi } from '@shared/ipc';
 import {
   render,
@@ -16,10 +16,12 @@ import { startCompletion } from '@codemirror/autocomplete';
 import { EditorView } from '@codemirror/view';
 import type { ScriptTab as ScriptTabModel, ScriptTabState } from '@shared/types';
 import { recallScroll } from '../../src/pages/Workspace/views/scrollMemory';
-import { ScriptTab } from '../../src/pages/Workspace/ScriptTab';
+import { ScriptTab } from '../helpers/scriptTab';
+import { _resetScriptRunsForTests } from '../../src/pages/Workspace/scriptRuns';
 import { installAtelierMock, uninstallAtelierMock } from '../helpers/atelierMock';
 import { invalidateSampleSchemaCache } from '../../src/features/fieldSuggestions/sources/sampleSchemaSource';
 import { invalidateSchemaEnumCache } from '../../src/features/fieldSuggestions/sources/schemaEnumSource';
+import { loadScriptEditor } from '../helpers/loadScriptEditor';
 
 // Spied so each write path can be checked for dropping the cached enum suggestions.
 vi.mock('../../src/features/fieldSuggestions/sources/schemaEnumSource', async (importOriginal) => ({
@@ -36,6 +38,7 @@ vi.mock('../../src/features/fieldSuggestions/sources/sampleSchemaSource', async 
 
 afterEach(() => {
   uninstallAtelierMock();
+  _resetScriptRunsForTests();
   vi.restoreAllMocks();
   vi.mocked(invalidateSampleSchemaCache).mockClear();
   vi.mocked(invalidateSchemaEnumCache).mockClear();
@@ -62,6 +65,8 @@ function tab(over: Partial<ScriptTabModel> = {}): ScriptTabModel {
     ...over,
   };
 }
+
+beforeAll(loadScriptEditor);
 
 describe('ScriptTab', () => {
   it('renders the title and the empty output text before any run', () => {
@@ -433,6 +438,40 @@ describe('ScriptTab — field-suggestion sample', () => {
 
     expect(invalidate).not.toHaveBeenCalled();
     expect(invalidateSchemaEnumCache).not.toHaveBeenCalled();
+  });
+});
+
+// One ScriptTab serves every script tab, so nothing about a run may live in it.
+describe('ScriptTab — a run belongs to its tab', () => {
+  it('shows as running on its own tab only, and lands there after a switch', async () => {
+    let finish!: () => void;
+    const run = vi.fn<IpcApi['script']['run']>(
+      () => new Promise((resolve) => { finish = () => resolve({ valueJson: '1', printBuffer: '', durationMs: 1 }); }),
+    );
+    const cancel = vi.fn(async () => undefined);
+    installAtelierMock({ script: { run, cancel } });
+    const patchA = vi.fn();
+    const patchB = vi.fn();
+    const a = tab({ id: 'a' });
+    const b = tab({ id: 'b' });
+    const { rerender, unmount } = render(<ScriptTab tab={a} onPatch={patchA} />);
+    fireEvent.click(screen.getByTestId('script-run-btn'));
+    await waitFor(() => expect(run).toHaveBeenCalledTimes(1));
+    expect(screen.queryByTestId('script-run-btn')).toBeNull();
+
+    rerender(<ScriptTab tab={b} onPatch={patchB} />);
+    expect(screen.getByTestId('script-run-btn')).toBeTruthy();
+
+    // A collection tab in between unmounts the script tab; the run is still there to cancel.
+    unmount();
+    const again = render(<ScriptTab tab={a} onPatch={patchA} />);
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(cancel).toHaveBeenCalledWith({ token: run.mock.calls[0]![0].cancelToken });
+
+    again.rerender(<ScriptTab tab={b} onPatch={patchB} />);
+    finish();
+    await waitFor(() => expect(patchA).toHaveBeenCalledWith(expect.objectContaining({ lastResult: expect.anything() })));
+    expect(patchB).not.toHaveBeenCalled();
   });
 });
 

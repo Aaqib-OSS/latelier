@@ -6,6 +6,9 @@
     "configFile": "vitest.stryker.config.ts"
   },
   "reporters": ["html", "clear-text", "progress"],
+  "clearTextReporter": {
+    "reportTests": false
+  },
   "ignorePatterns": ["release"],
   "coverageAnalysis": "perTest",
   "thresholds": {
@@ -14,6 +17,7 @@
     "break": 90
   },
   "mutate": [
+    "scripts/mutation-scope.mjs",
     "electron/db/migrationSafety.ts",
     "src/features/agents/agentsPage.ts",
     "src/features/agents/scrollRestore.ts",
@@ -73,8 +77,12 @@
     "src/utils/hostLocality.ts",
     "src/hooks/useRovingHighlight.ts",
     "src/hooks/useRovingFocus.ts",
+    "src/hooks/enterRow.ts",
+    "src/hooks/keepFocusOnRemoval.ts",
+    "src/hooks/listScrollerProps.ts",
     "src/utils/contextMenuKey.ts",
     "src/state/connectionPins.ts",
+    "src/state/savedScript.ts",
     "src/pages/Workspace/navigatorRoots.ts",
     "src/features/connections/switcherSections.ts",
     "src/features/connections/welcomeName.ts",

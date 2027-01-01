@@ -27,8 +27,8 @@ the work is "poke the cluster one expression at a time".
   `script:run` / `script:cancel`; structured result rendering (last
   expression value + a print buffer); cancellation by killing the
   child, keyed on a cancel token.
-- **Out**: persisting scripts as named/saved entities (covered by a
-  future `W13-saved-scripts.md`); multi-file imports / `require()`;
+- **Out**: persisting scripts as named/saved entities
+  ([W20](./W20-saved-scripts.md)); multi-file imports / `require()`;
   scheduled / repeating runs; sharing scripts across connections.
 
 ## Why a tab (not the W11 pane)
@@ -376,7 +376,9 @@ split survives relaunch).
   theme tokens, and a controlled `value` / `onChange` API. Buffer
   changes flow through the same 250 ms-debounced
   `api.tabs.update({ stateJson })` path the rest of the workspace
-  uses.
+  uses. The editor's code loads the first time an editor is shown, not at
+  startup (`components/LazyScriptEditor.tsx`, which every surface with an
+  editor imports); a blank box of the editor's size stands in meanwhile.
 - **Run / Cancel toolbar**: Run is `Cmd/Ctrl+Enter`. While a run is
   in flight the button flips to Cancel and dispatches
   `script:cancel`.
@@ -550,7 +552,7 @@ tracked as a follow-up in GitHub Issues.
 
 ### 8.3 Closing
 
-Closing a script tab that holds source offers Undo, and ⌘⇧T reopens it ([W01 §14.8](./W01-workspace-shell.md)).
+Closing a script tab that holds source offers Undo, and ⌘⇧T reopens it ([W01 §14.8](./W01-workspace-shell.md)). Both bring back its link to a Saved Script ([W20 §5](./W20-saved-scripts.md)).
 
 ### 8.4 Confirm a script that looks destructive
 
