@@ -59,6 +59,7 @@ import { useRegisterObjects } from '../commands/useRegisterObjects';
 import type { PaletteObject } from '../commands/types';
 import { collectionObject } from './Workspace/collectionObject';
 import { databaseObject, savedObject, tabObject } from './Workspace/paletteObjects';
+import { retainLiveFeeds } from './Workspace/Live/liveFeedStore';
 import { retainSchemaValues } from './Workspace/schemaValueStore';
 import { activateTab, closeTabGuarded, tabLabel } from './Workspace/tabActions';
 import {
@@ -158,6 +159,7 @@ function WorkspaceInner() {
   useNavigatorStatusSync(navigatorData, onNavigatorReconnect);
   const {
     prefsReady,
+    connectOnLaunch,
     leftWidth,
     innerHSplit,
     onePanelOnly,
@@ -542,7 +544,8 @@ function WorkspaceInner() {
   // than on <body>. `undefined` until the restore has landed, then that tab's
   // id until it has run; every other tab stays lazy.
   const restoredTabRef = React.useRef<string | null | undefined>(undefined);
-  const focusFilterRef = React.useRef(false);
+  // The tab whose filter is still owed that focus.
+  const focusFilterRef = React.useRef<string | null>(null);
   // Opens that must run nothing (a link, an Agent surface) still waiting for main. Leaving the Agents tab
   // puts the stored tab in front at once, before the open can mark it, so no tab runs by itself meanwhile.
   const unrunOpensRef = React.useRef(0);
@@ -565,6 +568,10 @@ function WorkspaceInner() {
       if (restoredTabRef.current === activeCollection.id) restoredTabRef.current = null;
       return;
     }
+    // With "Connect on launch" off, the run must not open the Connection by
+    // itself: a read on one the list has not named yet would connect it.
+    const held = restoredTabRef.current === activeCollection.id && (!prefsReady || !connectOnLaunch);
+    if (held && focusedConnection?.status !== 'connected') return;
     // A restored query is the user's own, so it runs only against a
     // Connection known to be connected and only when it can run as written.
     const restored =
@@ -576,17 +583,23 @@ function WorkspaceInner() {
     if (isKnownNotConnected(focusedConnection)) return;
     if (restoredTabRef.current === activeCollection.id) {
       restoredTabRef.current = null;
-      focusFilterRef.current = true;
+      focusFilterRef.current = activeCollection.id;
     }
     void queryRunner.run();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabs.loading, activeCollection?.id, activeView, queryRunner.run, focusedConnection, unrunOpenFailures]);
+  }, [tabs.loading, activeCollection?.id, activeView, queryRunner.run, focusedConnection, unrunOpenFailures, prefsReady, connectOnLaunch]);
   // After the run above, once the Filter Bar is on screen. Only from <body>:
-  // a dialog or a field the user already reached keeps the focus.
+  // a dialog or a field the user already reached keeps the focus. The run can
+  // start before the Connections have loaded, and the Connection pane then
+  // stands in for the Filter Bar until the connect lands, so the focus stays
+  // owed until the filter is there (#1173), or the user has gone elsewhere.
   React.useEffect(() => {
-    if (!focusFilterRef.current || initialLoadPending) return;
-    focusFilterRef.current = false;
-    if (document.activeElement === document.body) document.getElementById('query-bar-filter')?.focus();
+    if (focusFilterRef.current === null || initialLoadPending) return;
+    const stillThere = focusFilterRef.current === activeCollection?.id && activeView === 'documents';
+    const filter = stillThere ? document.getElementById('query-bar-filter') : null;
+    if (stillThere && !filter) return;
+    focusFilterRef.current = null;
+    if (document.activeElement === document.body) filter?.focus();
   }, [initialLoadPending, tabs.loading, activeCollection?.id, activeView, focusedConnection]);
 
   // Refs let palette-command perform() closures see fresh values without
@@ -1170,13 +1183,15 @@ function WorkspaceInner() {
           ['documents', 'Go to documents', '⌥1'],
           ['aggregation', 'Go to aggregation', '⌥2'],
           ['structure', 'Go to schema & indexes', '⌥3'],
+          ['live', 'Go to live changes', '⌥4'],
         ] as const
       ).map(([view, title, shortcut]) => ({
         id: `view.${view}`,
         title,
         group: 'view' as const,
         shortcut,
-        keywords: view === 'structure' ? ['structure', 'fields', 'index'] : [view],
+        keywords:
+          view === 'structure' ? ['structure', 'fields', 'index'] : view === 'live' ? ['live', 'tail', 'watch', 'change stream'] : [view],
         // eslint-disable-next-line react-hooks/refs
         when: () => activeCollectionRef.current !== null,
         perform: () => {
@@ -1557,6 +1572,28 @@ function WorkspaceInner() {
     [requestNavigatorDialog, openCreateIndex, queryRunner.isRunning, activeIsView],
   );
 
+  // Replaces the filter of the tab in front, shows its documents and runs.
+  const showDocumentsFor = React.useCallback(
+    (text: string) => {
+      const now = activeCollectionRef.current;
+      if (!now) return;
+      // One undo step in the drawer's own history, whether or not it is open.
+      recordFilterStep(now.id, {
+        to: text,
+        from: { queryRaw: now.state.queryRaw, filterDraft: now.state.filterDraft },
+      });
+      // The result shows on Documents only; the switch must not auto-run as well.
+      if ((now.state.activeView ?? 'documents') !== 'documents') {
+        skipAutoRunRef.current = now.id;
+        tabsRef.current.setActiveView(now.id, 'documents');
+      }
+      const patch = { queryRaw: text, filterDraft: undefined };
+      tabsRef.current.patchCollectionState(now.id, patch);
+      void run(patch, undefined, onUserRun);
+    },
+    [activeCollectionRef, tabsRef, run, onUserRun],
+  );
+
   // `⌘K`, paste a document's `_id`: filter the tab in front to it. The row
   // exists only for that query, and only with a collection tab in front.
   useRegisterCommands(
@@ -1575,29 +1612,12 @@ function WorkspaceInner() {
             title: `Find _id ${value} in ${a.dbName}.${a.collection}`,
             subtitle: 'Replaces the filter and runs it · Undo puts the old filter back',
             emphasis: value,
-            perform: () => {
-              const now = activeCollectionRef.current;
-              if (!now) return;
-              const text = JSON.stringify({ _id: { $oid: value } });
-              // One undo step in the drawer's own history, whether or not it is open.
-              recordFilterStep(now.id, {
-                to: text,
-                from: { queryRaw: now.state.queryRaw, filterDraft: now.state.filterDraft },
-              });
-              // The result shows on Documents only; the switch must not auto-run as well.
-              if ((now.state.activeView ?? 'documents') !== 'documents') {
-                skipAutoRunRef.current = now.id;
-                tabsRef.current.setActiveView(now.id, 'documents');
-              }
-              const patch = { queryRaw: text, filterDraft: undefined };
-              tabsRef.current.patchCollectionState(now.id, patch);
-              void run(patch, undefined, onUserRun);
-            },
+            perform: () => showDocumentsFor(JSON.stringify({ _id: { $oid: value } })),
           };
         },
       },
     ],
-    [run, onUserRun],
+    [showDocumentsFor],
   );
 
   // Keyboard shortcuts
@@ -1605,16 +1625,16 @@ function WorkspaceInner() {
     const handler = (e: KeyboardEvent) => {
       const mod = e.metaKey || e.ctrlKey;
       const origin = e.target instanceof HTMLElement ? e.target : null;
-      // ⌥1–⌥3 (W01 §14.11): the code, since Option-digit types a character on
+      // ⌥1–⌥4 (W01 §14.11): the code, since Option-digit types a character on
       // a Mac. Left alone in a text field, where that character is the point.
       // The Agents tab in front hides the stored one: its view keys are not this page's.
       const agentsFront = agentsTabRef.current.open && agentsTabRef.current.focused;
-      if (e.altKey && !mod && !e.shiftKey && /^Digit[123]$/.test(e.code)) {
+      if (e.altKey && !mod && !e.shiftKey && /^Digit[1234]$/.test(e.code)) {
         if (agentsFront) return;
         const a = activeCollectionRef.current;
         if (!a || origin?.closest('[role="dialog"], [role="alertdialog"], input, textarea, select, [contenteditable="true"]')) return;
         e.preventDefault();
-        tabs.setActiveView(a.id, (['documents', 'aggregation', 'structure'] as const)[Number(e.code.slice(5)) - 1]!);
+        tabs.setActiveView(a.id, (['documents', 'aggregation', 'structure', 'live'] as const)[Number(e.code.slice(5)) - 1]!);
         return;
       }
       if (!mod) return;
@@ -1761,19 +1781,23 @@ function WorkspaceInner() {
   // Only the Focused Tab's own Connection auto-connects on launch; every
   // other Connection with tabs stays Dormant, keeping launch fast. Fires at
   // most once, guarded on isConnectionActive so an already-connecting/-connected one isn't re-kicked.
+  // "Connect on launch" off leaves it Dormant too, behind its pane's Connect button (#901).
   const launchConnectRef = React.useRef(false);
   React.useEffect(() => {
     if (launchConnectRef.current) return;
-    if (tabs.loading || connectionsLoading) return;
+    if (tabs.loading || connectionsLoading || !prefsReady) return;
     launchConnectRef.current = true;
-    if (focusedConnection && !isConnectionActive(focusedConnection.status)) {
+    if (connectOnLaunch && focusedConnection && !isConnectionActive(focusedConnection.status)) {
       openConnection(focusedConnection.id);
     }
-  }, [tabs.loading, connectionsLoading, focusedConnection, openConnection]);
+  }, [tabs.loading, connectionsLoading, prefsReady, connectOnLaunch, focusedConnection, openConnection]);
 
-  // A closed tab takes its sampled values with it (W16 §17).
+  // A closed tab takes its sampled values (W16 §17) and its live tail (W21 §1) with it.
   React.useEffect(() => {
-    if (!tabs.loading) retainSchemaValues(tabs.tabs.map((t) => t.id));
+    if (tabs.loading) return;
+    const ids = tabs.tabs.map((t) => t.id);
+    retainSchemaValues(ids);
+    retainLiveFeeds(ids);
   }, [tabs.tabs, tabs.loading]);
 
   // Closes one Connection's tabs, surfacing a title on failure rather than
@@ -2396,7 +2420,8 @@ function WorkspaceInner() {
         structureInitialCreate={
           createIndexRequest?.tabId === activeCollection?.id ? createIndexRequest : null
         }
-        onStructureInitialCreateConsumed={onCreateIndexConsumed}
+        onShowDocument={showDocumentsFor}
+            onStructureInitialCreateConsumed={onCreateIndexConsumed}
         connectErrors={navigatorTree.connectErrors}
         agentsView={agentsView}
       />
